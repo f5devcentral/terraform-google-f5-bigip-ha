@@ -8,7 +8,14 @@ import pytest
 import requests
 lazy from google.cloud import compute_v1
 
-from tests import DEFAULT_REQUESTS_TIMEOUT, DEFAULT_TARGET_SIZE, run_tf_in_workspace
+from tests import (
+    DEFAULT_REQUESTS_TIMEOUT,
+    DEFAULT_TARGET_SIZE,
+    default_assert_address,
+    default_assert_data_sync_firewall,
+    default_assert_mgt_sync_firewall,
+    run_tf_in_workspace,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -162,3 +169,51 @@ def test_vip(
     response = requests.get(url=f"https://{vip}/", verify=False, timeout=DEFAULT_REQUESTS_TIMEOUT)
     assert response.status_code == requests.codes["ok"]
     assert response.json()
+
+
+def test_dsc_control_plane_addresses(
+    subnet_self_links: list[str],
+    fixture_output: dict[str, Any],
+    address_retriever: Callable[[str], compute_v1.Address],
+) -> None:
+    """Raise an AssertionError if the expected reserved address does not meet expectations."""
+    assert fixture_output is not None
+    self_links = cast("dict[str, str]", fixture_output["self_links"])
+    assert self_links
+    assert len(self_links) == DEFAULT_TARGET_SIZE
+    for name in [self_link.split("/")[-1] for self_link in self_links]:
+        address = address_retriever(f"{name}-dsc-cp")
+        default_assert_address(address, expected_subnet=subnet_self_links[1])
+
+
+def test_dsc_data_plane_addresses(
+    subnet_self_links: list[str],
+    fixture_output: dict[str, Any],
+    address_retriever: Callable[[str], compute_v1.Address],
+) -> None:
+    """Raise an AssertionError if the expected reserved address does not meet expectations."""
+    assert fixture_output is not None
+    self_links = cast("dict[str, str]", fixture_output["self_links"])
+    assert self_links
+    assert len(self_links) == DEFAULT_TARGET_SIZE
+    for name in [self_link.split("/")[-1] for self_link in self_links]:
+        address = address_retriever(f"{name}-dsc-dp")
+        default_assert_address(address, expected_subnet=subnet_self_links[0])
+
+
+def test_mgt_sync_firewall(
+    fixture_name: str,
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the mgt_sync firewall rule does not meet expectations."""
+    firewall = firewall_retriever(f"{fixture_name}-allow-dsc-mgmt")
+    default_assert_mgt_sync_firewall(firewall, expected_network=f"{fixture_name}-1")
+
+
+def test_data_sync_firewall(
+    fixture_name: str,
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the data_sync firewall rule does not meet expectations."""
+    firewall = firewall_retriever(f"{fixture_name}-allow-dsc-data")
+    default_assert_data_sync_firewall(firewall, expected_network=f"{fixture_name}-0")

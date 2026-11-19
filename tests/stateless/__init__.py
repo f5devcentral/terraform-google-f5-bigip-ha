@@ -270,3 +270,35 @@ def default_assert_managed_instance_instance_health(
     for health in values:
         assert health.detailed_health_state in expected_states
         assert health.health_check
+
+
+def default_assert_livez_firewall(
+    firewall: compute_v1.Firewall,
+    expected_network: str | None = None,
+    expected_sa: str | None = None,
+) -> None:
+    """Verify the expected firewall rule meets expectations."""
+    assert firewall
+    assert firewall.description == "Allow liveness check for MIG"
+    assert not firewall.disabled
+    assert firewall.priority == 1000  # noqa: PLR2004
+    assert firewall.direction == "INGRESS"
+    assert firewall.allowed
+    assert len(firewall.allowed) == 1
+    for rule in firewall.allowed:
+        assert rule
+        assert rule.I_p_protocol == "tcp"
+        assert rule.ports
+        assert rule.ports == ["26000"]
+    assert not firewall.denied
+    assert not firewall.destination_ranges
+    assert firewall.source_ranges
+    assert Counter(firewall.source_ranges) == Counter(["35.191.0.0/16", "130.211.0.0/22"])
+    assert not firewall.source_service_accounts
+    assert not firewall.source_tags
+    assert not firewall.target_tags
+    if expected_network:
+        assert firewall.network.endswith(expected_network)
+    if expected_sa:
+        assert firewall.target_service_accounts
+        assert expected_sa in firewall.target_service_accounts

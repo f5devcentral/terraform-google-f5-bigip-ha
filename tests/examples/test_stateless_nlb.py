@@ -10,7 +10,11 @@ import requests
 from google.cloud import compute_v1
 
 from tests import DEFAULT_REQUESTS_TIMEOUT, DEFAULT_TARGET_SIZE, run_tf_in_workspace
-from tests.stateless import DEFAULT_INSTANCE_GROUP_MANAGER_SELF_LINK_PATTERN, DEFAULT_INSTANCE_GROUP_SELF_LINK_PATTERN
+from tests.stateless import (
+    DEFAULT_INSTANCE_GROUP_MANAGER_SELF_LINK_PATTERN,
+    DEFAULT_INSTANCE_GROUP_SELF_LINK_PATTERN,
+    default_assert_livez_firewall,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -28,6 +32,12 @@ def fixture_name(prefix: str) -> str:
 def fixture_labels(fixture_name: str, labels: dict[str, str]) -> dict[str, str]:
     """Return a dict of labels for this test module."""
     return {"fixture": fixture_name} | labels
+
+
+@pytest.fixture(scope="module")
+def sa_email(project_id: str, fixture_name: str) -> str:
+    """Return the service account email for this test case."""
+    return f"{fixture_name}@{project_id}.iam.gserviceaccount.com"
 
 
 @pytest.fixture(scope="module")
@@ -193,3 +203,13 @@ def test_vip(
     response = requests.get(url=f"https://{vip}/", verify=False, timeout=DEFAULT_REQUESTS_TIMEOUT)
     assert response.status_code == requests.codes["ok"]
     assert response.json()
+
+
+def test_livez_firewall(
+    fixture_name: str,
+    sa_email: str,
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the mgt_sync firewall rule does not meet expectations."""
+    firewall = firewall_retriever(f"{fixture_name}-allow-livez")
+    default_assert_livez_firewall(firewall, expected_network=f"{fixture_name}-0", expected_sa=sa_email)

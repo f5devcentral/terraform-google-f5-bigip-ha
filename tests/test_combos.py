@@ -21,14 +21,17 @@ from tests import (
     MAX_NIC_COUNT,
     Scenario,
     default_assert_accelerator_configs,
+    default_assert_address,
     default_assert_advanced_machine_features,
     default_assert_confidential_instance_config,
     default_assert_customer_encryption_key,
+    default_assert_data_sync_firewall,
     default_assert_disks,
     default_assert_display_device,
     default_assert_instance,
     default_assert_labels,
     default_assert_metadata,
+    default_assert_mgt_sync_firewall,
     default_assert_network_interfaces,
     default_assert_network_performance_config,
     default_assert_reservation_affinity,
@@ -92,6 +95,7 @@ def subnet_ranges(
 
 @pytest.fixture(scope="module")
 def subnet_self_links(
+    fixture_name: str,
     subnet_ranges: list[ipaddress.IPv4Network],
     network_builder: Callable[..., str],
     subnet_builder: Callable[..., str],
@@ -103,7 +107,7 @@ def subnet_self_links(
     """
     subnets: list[str] = []
     for i, cidr in enumerate(subnet_ranges[:MAX_NIC_COUNT]):
-        vpc_name = f"{FIXTURE_NAME}-{i}"
+        vpc_name = f"{fixture_name}-{i}"
         network_self_link = network_builder(name=vpc_name)
         if i <= 1:
             allow_ingress_firewall_builder(network=network_self_link, name=vpc_name)
@@ -282,3 +286,61 @@ def test_instances(  # noqa: PLR0917
         default_assert_tags(instance.tags, expected_tags=[cluster_tag])
         bigip_is_ready_asserter(instance=instance)
     active_standby_asserter(instances=instances)
+
+
+def test_dsc_control_plane_addresses(
+    subnet_self_links: list[str],
+    fixture_output: tuple[Scenario, dict[str, Any]],
+    address_retriever: Callable[[str], compute_v1.Address],
+) -> None:
+    """Raise an AssertionError if the expected reserved address does not meet expectations."""
+    output_values = fixture_output[1]
+    names = cast("list[str]", output_values["names"])
+    assert names
+    assert len(names) == DEFAULT_TARGET_SIZE
+    for name in names:
+        address = address_retriever(f"{name}-dsc-cp")
+        default_assert_address(address, expected_subnet=subnet_self_links[1])
+
+
+def test_dsc_data_plane_addresses(
+    subnet_self_links: list[str],
+    fixture_output: tuple[Scenario, dict[str, Any]],
+    address_retriever: Callable[[str], compute_v1.Address],
+) -> None:
+    """Raise an AssertionError if the expected reserved address does not meet expectations."""
+    output_values = fixture_output[1]
+    names = cast("list[str]", output_values["names"])
+    assert names
+    assert len(names) == DEFAULT_TARGET_SIZE
+    for name in names:
+        address = address_retriever(f"{name}-dsc-dp")
+        default_assert_address(address, expected_subnet=subnet_self_links[0])
+
+
+def test_mgt_sync_firewall(
+    fixture_name: str,
+    fixture_output: tuple[Scenario, dict[str, Any]],
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the mgt_sync firewall rule does not meet expectations."""
+    scenario = fixture_output[0]
+    output_values = fixture_output[1]
+    expected_tag = cast("str", output_values["cluster_tag"])
+    assert expected_tag
+    firewall = firewall_retriever(f"{scenario!s}-allow-dsc-mgmt")
+    default_assert_mgt_sync_firewall(firewall, expected_network=f"{fixture_name}-1", expected_tags=[expected_tag])
+
+
+def test_data_sync_firewall(
+    fixture_name: str,
+    fixture_output: tuple[Scenario, dict[str, Any]],
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the data_sync firewall rule does not meet expectations."""
+    scenario = fixture_output[0]
+    output_values = fixture_output[1]
+    expected_tag = cast("str", output_values["cluster_tag"])
+    assert expected_tag
+    firewall = firewall_retriever(f"{scenario!s}-allow-dsc-data")
+    default_assert_data_sync_firewall(firewall, expected_network=f"{fixture_name}-0", expected_tags=[expected_tag])

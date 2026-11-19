@@ -62,6 +62,7 @@ from tests.stateless import (
     default_assert_instance_group_manager_status,
     default_assert_instance_group_manager_update_policy,
     default_assert_instance_group_manager_versions,
+    default_assert_livez_firewall,
     default_assert_managed_instance,
     default_assert_managed_instance_instance_health,
     default_assert_named_ports,
@@ -447,3 +448,15 @@ def test_instances(  # noqa: PLR0917
         default_assert_customer_encryption_key(instance.source_machine_image_encryption_key)
         default_assert_tags(instance.tags)
         bigip_is_ready_asserter(instance=instance)
+
+
+def test_livez_firewall(
+    fixture_name: str,
+    sa_email: str,
+    fixture_output: tuple[Scenario, dict[str, Any]],
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the mgt_sync firewall rule does not meet expectations."""
+    scenario = fixture_output[0]
+    firewall = firewall_retriever(f"{scenario!s}-allow-livez")
+    default_assert_livez_firewall(firewall, expected_network=f"{fixture_name}-0", expected_sa=sa_email)

@@ -16,14 +16,17 @@ from tests import (
     DEFAULT_INSTANCE_NIC_TYPE,
     DEFAULT_TARGET_SIZE,
     default_assert_accelerator_configs,
+    default_assert_address,
     default_assert_advanced_machine_features,
     default_assert_confidential_instance_config,
     default_assert_customer_encryption_key,
+    default_assert_data_sync_firewall,
     default_assert_disks,
     default_assert_display_device,
     default_assert_instance,
     default_assert_labels,
     default_assert_metadata,
+    default_assert_mgt_sync_firewall,
     default_assert_network_performance_config,
     default_assert_reservation_affinity,
     default_assert_resource_policies,
@@ -220,3 +223,57 @@ def assert_network_interfaces(
             assert primary_ip in expected_subnets[i]
         assert network_interface.nic_type == DEFAULT_INSTANCE_NIC_TYPE
         assert network_interface.stack_type == "IPV4_ONLY"
+
+
+def test_dsc_control_plane_addresses(
+    subnet_self_links: list[str],
+    fixture_output: dict[str, Any],
+    address_retriever: Callable[[str], compute_v1.Address],
+) -> None:
+    """Raise an AssertionError if the expected reserved address does not meet expectations."""
+    assert fixture_output is not None
+    names = cast("list[str]", fixture_output["names"])
+    assert names
+    assert len(names) == DEFAULT_TARGET_SIZE
+    for name in names:
+        address = address_retriever(f"{name}-dsc-cp")
+        default_assert_address(address, expected_subnet=subnet_self_links[1])
+
+
+def test_dsc_data_plane_addresses(
+    subnet_self_links: list[str],
+    fixture_output: dict[str, Any],
+    address_retriever: Callable[[str], compute_v1.Address],
+) -> None:
+    """Raise an AssertionError if the expected reserved address does not meet expectations."""
+    assert fixture_output is not None
+    names = cast("list[str]", fixture_output["names"])
+    assert names
+    assert len(names) == DEFAULT_TARGET_SIZE
+    for name in names:
+        address = address_retriever(f"{name}-dsc-dp")
+        default_assert_address(address, expected_subnet=subnet_self_links[0])
+
+
+def test_mgt_sync_firewall(
+    fixture_name: str,
+    fixture_output: dict[str, Any],
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the mgt_sync firewall rule does not meet expectations."""
+    expected_tag = cast("str", fixture_output["cluster_tag"])
+    assert expected_tag
+    firewall = firewall_retriever(f"{fixture_name}-allow-dsc-mgmt")
+    default_assert_mgt_sync_firewall(firewall, expected_network=f"{fixture_name}-1", expected_tags=[expected_tag])
+
+
+def test_data_sync_firewall(
+    fixture_name: str,
+    fixture_output: dict[str, Any],
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the data_sync firewall rule does not meet expectations."""
+    expected_tag = cast("str", fixture_output["cluster_tag"])
+    assert expected_tag
+    firewall = firewall_retriever(f"{fixture_name}-allow-dsc-data")
+    default_assert_data_sync_firewall(firewall, expected_network=f"{fixture_name}-0", expected_tags=[expected_tag])

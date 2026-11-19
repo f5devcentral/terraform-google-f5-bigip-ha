@@ -901,3 +901,47 @@ def secret_retriever(
         return value.payload.data
 
     return _retriever
+
+
+@pytest.fixture(scope="session")
+def firewall_retriever(
+    firewalls_client: compute_v1.FirewallsClient,
+    project_id: str,
+) -> Callable[[str], compute_v1.Firewall]:
+    """Return a function that will return the Firewall object for the named firewall, or raise a NotFound exception."""
+
+    def _retriever(name: str) -> compute_v1.Firewall:
+        return firewalls_client.get(
+            request=compute_v1.GetFirewallRequest(
+                firewall=name,
+                project=project_id,
+            ),
+        )
+
+    return _retriever
+
+
+@pytest.fixture(scope="session")
+def addresses_client() -> compute_v1.AddressesClient:
+    """Return a reusable Compute Engine v1 Addresses API client."""
+    return compute_v1.AddressesClient()
+
+
+@pytest.fixture(scope="session")
+def address_retriever(
+    addresses_client: compute_v1.AddressesClient,
+    project_id: str,
+    region: str,
+) -> Callable[[str], compute_v1.Address]:
+    """Return a function that will return the Address object for the named address, or raise a NotFound exception."""
+
+    def _retriever(name: str) -> compute_v1.Address:
+        return addresses_client.get(
+            request=compute_v1.GetAddressRequest(
+                address=name,
+                project=project_id,
+                region=region,
+            ),
+        )
+
+    return _retriever
