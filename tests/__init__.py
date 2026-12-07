@@ -20,6 +20,7 @@ import jsonschema
 import referencing
 import requests
 import yaml
+lazy from google.api_core import extended_operation
 lazy from google.cloud import compute_v1
 
 type AsserterFunc = Callable[[int | str | None], None]
@@ -62,6 +63,7 @@ DEFAULT_INSTANCE_SERVICE_ACCOUNT_EMAIL_PATTERN = re.compile(
 DEFAULT_ADDRESS_DESCRIPTION_PATTERN = re.compile(r"^Reserved (?:control|data)-plane address for BIG-IP instance")
 DEFAULT_WAIT_FOR_TIMEOUT = timedelta(seconds=1200)
 DEFAULT_REQUESTS_TIMEOUT = (30, 10)
+WAIT_FOR_SLEEP_SECS = 10
 
 
 def _schema_fetcher(uri: str) -> referencing.Resource:
@@ -506,12 +508,7 @@ def default_assert_network_interfaces(
     else:
         assert len(network_interfaces) > 1
     for i, network_interface in enumerate(network_interfaces):
-        # NOTE: Most scenarios assign public IP address on eth1 for verification, which is NOT the module default.
-        assert len(network_interface.access_configs) == (1 if i == min(len(network_interfaces) - 1, 1) else 0)
-        for access_config in network_interface.access_configs:
-            public_ip = ipaddress.IPv4Address(access_config.nat_i_p)
-            assert public_ip
-            assert not public_ip.is_private
+        assert len(network_interface.access_configs) == 0
         assert len(network_interface.alias_ip_ranges) == 0
         assert len(network_interface.ipv6_access_configs) == 0
         assert not network_interface.ipv6_address
@@ -799,3 +796,11 @@ def default_assert_data_sync_firewall(
         assert all(tag in firewall.source_tags for tag in expected_tags)
         assert firewall.target_tags
         assert all(tag in firewall.target_tags for tag in expected_tags)
+
+
+def handle_extended_operation(operation: extended_operation.ExtendedOperation, timeout: int = 300) -> Any:  # noqa: ANN401
+    """Watch the operation and raise an error if it indicates a failure."""
+    result = operation.result(timeout=timeout)
+    if operation.error_code:
+        raise operation.exception() or RuntimeError(operation.error_message)
+    return result

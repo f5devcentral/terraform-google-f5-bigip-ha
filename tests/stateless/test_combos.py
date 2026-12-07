@@ -97,7 +97,7 @@ def sa_email(service_account_builder: Callable[..., str], fixture_name: str) -> 
 def fixture_metadata() -> dict[str, str]:
     """Return a metadata dictionary with block-project-ssh-keys enabled, an instance SSH key, and minimal user-data."""
     return {
-        "block-project-ssh-keys": "TRUE",
+        "block-project-ssh-keys": "FALSE",
         "enable-guest-attributes": "TRUE",
     }
 
@@ -116,17 +116,36 @@ def subnet_self_links(
     subnet_ranges: list[ipaddress.IPv4Network],
     network_builder: Callable[..., str],
     subnet_builder: Callable[..., str],
-    allow_ingress_firewall_builder: Callable[..., str],
+    allow_iap_ingress_firewall_builder: Callable[..., str],
 ) -> list[str]:
     """Create testing VPC subnets for external and management interfaces, returning their self-links."""
     subnets: list[str] = []
     for i, cidr in enumerate(subnet_ranges):
         vpc_name = f"{fixture_name}-{i}"
-        network_self_link = network_builder(name=vpc_name)
-        if min(len(subnet_ranges) - 1, 1):
-            allow_ingress_firewall_builder(network=network_self_link, name=vpc_name)
+        network_self_link = network_builder(name=vpc_name, enable_nat=i <= 1)
         subnets.append(subnet_builder(name=vpc_name, cidr=str(cidr), network_self_link=network_self_link))
+        # Add support for IAP tunneling to management VPC
+        if i <= 1:
+            allow_iap_ingress_firewall_builder(network=network_self_link, name=vpc_name)
     return subnets
+
+
+@pytest.fixture(scope="module")
+def ssh_config(
+    fixture_name: str,
+    ssh_config_builder: Callable[[str], Generator[pathlib.Path]],
+) -> Generator[pathlib.Path]:
+    """Return the path of an SSH config file to use for this test scenario."""
+    yield from ssh_config_builder(f"{fixture_name}-1")
+
+
+@pytest.fixture(scope="module")
+def ssh_config_1nic(
+    fixture_name: str,
+    ssh_config_builder: Callable[[str], Generator[pathlib.Path]],
+) -> Generator[pathlib.Path]:
+    """Return the path of an SSH config file to use for 1nic instances in this test scenario."""
+    yield from ssh_config_builder(f"{fixture_name}-0")
 
 
 @pytest.fixture(scope="module")
@@ -180,10 +199,8 @@ def scenario(  # noqa: PLR0917
         "interfaces": [
             {
                 "subnet_id": self_link,
-                "public_ip": i == min(scenario.nic_count - 1, 1),
             }
-            for i, self_link in enumerate(subnet_self_links)
-            if i < scenario.nic_count
+            for self_link in subnet_self_links[: scenario.nic_count]
         ],
     }
     # Single-NIC scenario must use the runtime-init configuration that is specific to it
@@ -215,6 +232,7 @@ def fixture_output(
     fixture_dir: Callable[[str], pathlib.Path],
     template_fixture_output: tuple[Scenario, dict[str, Any]],
     wait_for_instance_group_manager_deleted: Callable[..., None],
+    project_metadata_ssh_key: None,  # noqa: ARG001 # Test case depends on SSH public key being in project metadata
 ) -> Generator[tuple[Scenario, dict[str, Any]]]:
     """Create a MIG using template for test scenario."""
     scenario = template_fixture_output[0]
@@ -409,16 +427,20 @@ def test_managed_instances(
 
 def test_instances(  # noqa: PLR0917
     guest_attributes_asserter: Callable[..., None],
-    bigip_is_ready_asserter: Callable[..., None],
+    wait_for_is_ready: Callable[..., None],
     instances_for_scenario: tuple[Scenario, list[compute_v1.Instance]],
     sa_email: str,
     fixture_labels: dict[str, str],
     fixture_metadata: dict[str, str],
     subnet_ranges: list[ipaddress.IPv4Network],
+    all_active_asserter: Callable[..., None],
+    ssh_config: pathlib.Path,
+    ssh_config_1nic: pathlib.Path,
 ) -> None:
     """Raise an AssertionError if the instances do not match expectations."""
     scenario = instances_for_scenario[0]
     instances = instances_for_scenario[1]
+    ssh_config_for_scenario = ssh_config_1nic if scenario.nic_count == 1 else ssh_config
     for instance in instances:
         guest_attributes_asserter(instance)
         default_assert_instance(instance, hostname_asserter=unset_asserter)
@@ -447,7 +469,8 @@ def test_instances(  # noqa: PLR0917
         default_assert_shielded_instance_integrity_policy(instance.shielded_instance_integrity_policy)
         default_assert_customer_encryption_key(instance.source_machine_image_encryption_key)
         default_assert_tags(instance.tags)
-        bigip_is_ready_asserter(instance=instance)
+        wait_for_is_ready(instance=instance, ssh_config=ssh_config_for_scenario)
+    all_active_asserter(instances=instances, ssh_config=ssh_config_for_scenario)
 
 
 def test_livez_firewall(

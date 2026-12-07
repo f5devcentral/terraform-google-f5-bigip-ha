@@ -5,25 +5,39 @@ import os
 import pathlib
 import re
 import shutil
+import tempfile
 import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
-from typing import Any
-lazy from collections.abc import Callable
+from typing import Any, cast
+lazy from collections.abc import Callable, Generator, Mapping
 
+import cryptography.hazmat.primitives.serialization
 import google.auth
+import google.auth.credentials
+import google.auth.transport
+import google.auth.transport.requests
+import google.oauth2
+import google.oauth2.credentials
+import google.oauth2.id_token
 import pytest
 import requests
 import requests.auth
-from google.api_core import exceptions, extended_operation
-from google.cloud import compute_v1, iam_admin_v1, secretmanager_v1, storage
+import testinfra
+import testinfra.host
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from filelock import FileLock
+from google.api_core import exceptions
+from google.cloud import compute_v1, iam_admin_v1, iap_v1, secretmanager_v1, storage
+from google.iam.v1 import iam_policy_pb2, policy_pb2
 
 from tests import (
-    ADMIN_USER_PASSWORD,
     DEFAULT_INSTANCE_SELF_LINK_PATTERN,
     DEFAULT_REQUESTS_TIMEOUT,
     DEFAULT_WAIT_FOR_TIMEOUT,
     MAX_NIC_COUNT,
+    WAIT_FOR_SLEEP_SECS,
+    handle_extended_operation,
     skip_destroy_phase,
 )
 from tests.stateless import DEFAULT_INSTANCE_GROUP_MANAGER_SELF_LINK_PATTERN
@@ -37,12 +51,13 @@ DEFAULT_LABELS = {
 DEFAULT_REGION = "us-central1"
 DEFAULT_TF_STATE_PREFIX = "tests/terraform-google-f5-bigip-ha"
 DEFAULT_ADMIN_USER = "admin"
+ALL_NETWORKS_CIDR = ipaddress.IPv4Network("172.16.0.0/12")
 
 
 @pytest.fixture(scope="session")
 def subnet_ranges_builder() -> Callable[[int | None], list[ipaddress.IPv4Network]]:
     """Return a builder that will return range of CIDRs to use for test scenario subnets."""
-    ranges = list(ipaddress.IPv4Network("172.16.0.0/12").subnets(new_prefix=24))[:8]
+    ranges = list(ALL_NETWORKS_CIDR.subnets(new_prefix=24))[:8]
 
     def _builder(count: int | None = None) -> list[ipaddress.IPv4Network]:
         if count is None:
@@ -301,98 +316,202 @@ def get_public_address(instance: compute_v1.Instance, interface_index: int | Non
     return interface.access_configs[0].nat_i_p
 
 
-def management_url(instance: compute_v1.Instance) -> str:
-    """Return the base management HTTPS URL for Compute Engine instance."""
-    return f"https://{get_public_address(instance=instance)}{':8443' if len(instance.network_interfaces) == 1 else ''}"
+def get_private_address(instance: compute_v1.Instance, interface_index: int | None = None) -> str:
+    """Extract the private IP address of the instance's interface at index."""
+    assert instance.network_interfaces
+    if interface_index is None:
+        # Default to expected management interface
+        interface_index = min(len(instance.network_interfaces) - 1, 1)
+    interface = instance.network_interfaces[interface_index]
+    assert interface
+    return interface.network_i_p
 
 
 @pytest.fixture(scope="session")
-def sys_ready_retriever() -> Callable[[compute_v1.Instance, str | None], dict[str, Any]]:
-    """Return a retriever and parser for iControlRest /mgmt/tm/sys/ready endpoint."""
+def host_builder() -> Callable[[compute_v1.Instance, pathlib.Path, int | None], testinfra.host.Host]:
+    """Return a function that will create a testinfra Host for a BIG-IP instance, with custom SSH configuration."""
 
-    def _retriever(instance: compute_v1.Instance, password: str | None = None) -> dict[str, Any]:
-        if not password:
-            password = ADMIN_USER_PASSWORD
-        return requests.get(
-            url=f"{management_url(instance)}/mgmt/tm/sys/ready",
-            auth=requests.auth.HTTPBasicAuth(username="admin", password=password),
-            verify=False,
-            timeout=DEFAULT_REQUESTS_TIMEOUT,
-        ).json()
+    def _builder(
+        instance: compute_v1.Instance,
+        ssh_config: pathlib.Path,
+        interface_index: int | None = None,
+    ) -> testinfra.host.Host:
+        assert instance
+        host = get_private_address(instance=instance, interface_index=interface_index)
+        # NOTE: Native paramiko fails to close fd's on error, leading to false positive failures and termination of
+        # tests. Using wrapped ssh command works correctly.
+        return testinfra.get_host(hostspec=f"ssh://admin@{host}", ssh_config=ssh_config.as_posix())
+
+    return _builder
+
+
+@pytest.fixture(scope="session")
+def failover_status_retriever() -> Callable[[testinfra.host.Host], str | None]:
+    """Return a retriever of failover status."""
+
+    def _retriever(host: testinfra.host.Host) -> str | None:
+        try:
+            result = host.run("tmsh show /cm failover-status")
+            if result.failed:
+                result = host.run("show /cm failover-status")
+            if result.failed:
+                return None
+            status = re.search(r"^Status\s+(\w+)", result.stdout, flags=re.MULTILINE)
+            if not status:
+                return None
+            return status.group(1).lower()
+        except RuntimeError, TimeoutError:
+            return None
 
     return _retriever
 
 
 @pytest.fixture(scope="session")
-def cm_device_retriever() -> Callable[[compute_v1.Instance, str | None], dict[str, Any]]:
-    """Return a retriever and parser for iControlRest /mgmt/tm/cm/device endpoints."""
+def wait_for_is_ready(
+    host_builder: Callable[[compute_v1.Instance, pathlib.Path, int | None], testinfra.host.Host],
+) -> Callable[[compute_v1.Instance, pathlib.Path, int | None, timedelta | None], None]:
+    """Return a function that waits for a BIG-IP instance to be ready for use within a given timeout."""
+    is_config_ready = re.compile(r"^config\s+yes$", re.MULTILINE)
+    is_license_ready = re.compile(r"^license\s+yes$", re.MULTILINE)
+    is_provision_ready = re.compile(r"^provision\s+yes$", re.MULTILINE)
 
-    def _retriever(instance: compute_v1.Instance, password: str | None = None) -> dict[str, Any]:
-        if not password:
-            password = ADMIN_USER_PASSWORD
-        return requests.get(
-            url=f"{management_url(instance)}/mgmt/tm/cm/device/{instance.hostname}",
-            auth=requests.auth.HTTPBasicAuth(username="admin", password=password),
-            verify=False,
-            timeout=DEFAULT_REQUESTS_TIMEOUT,
-        ).json()
+    def _is_ready(host: testinfra.host.Host) -> bool:
+        try:
+            result = host.run("tmsh show /sys ready")
+            if result.failed:
+                result = host.run("show /sys ready")
+            if result.failed:
+                return False
+            return (
+                is_config_ready.search(result.stdout) is not None
+                and is_license_ready.search(result.stdout) is not None
+                and is_provision_ready.search(result.stdout) is not None
+            )
+        except RuntimeError, TimeoutError:
+            return False
 
-    return _retriever
+    def _wait(
+        instance: compute_v1.Instance,
+        ssh_config: pathlib.Path,
+        interface_index: int | None = None,
+        timeout: timedelta | None = None,
+    ) -> None:
+        assert instance
+        assert ssh_config.exists()
+        timeout_ts = datetime.fromisoformat(instance.creation_timestamp) + (
+            timeout if timeout is not None else DEFAULT_WAIT_FOR_TIMEOUT
+        )
+        host = host_builder(instance, ssh_config, interface_index)
+        while not _is_ready(host):
+            if datetime.now(UTC) > timeout_ts:
+                raise TimeoutError
+            time.sleep(WAIT_FOR_SLEEP_SECS)
+
+    return _wait
 
 
 @pytest.fixture(scope="session")
 def active_standby_asserter(
-    cm_device_retriever: Callable[[compute_v1.Instance, str | None], dict[str, Any]],
-) -> Callable[[list[compute_v1.Instance]], None]:
-    """Return an asserter function that verifies one instance is 'active', and all others are 'standby'."""
+    host_builder: Callable[[compute_v1.Instance, pathlib.Path, int | None], testinfra.host.Host],
+    failover_status_retriever: Callable[[testinfra.host.Host], str | None],
+) -> Callable[[list[compute_v1.Instance], pathlib.Path, int | None, timedelta | None], None]:
+    """Return an asserter function that verifies one BIG-IP is 'active' and all others are 'standby'."""
 
-    def _asserter(instances: list[compute_v1.Instance], password: str | None = None) -> None:
+    def _wait_for_status(
+        instance: compute_v1.Instance,
+        ssh_config: pathlib.Path,
+        interface_index: int | None = None,
+        timeout: timedelta | None = None,
+    ) -> str:
+        assert instance
+        assert len(instance.network_interfaces) > 1
+        assert ssh_config.exists()
+        timeout_ts = datetime.fromisoformat(instance.creation_timestamp) + (
+            timeout if timeout is not None else DEFAULT_WAIT_FOR_TIMEOUT
+        )
+        host = host_builder(instance, ssh_config, interface_index)
+        result = None
+        while result is None:
+            result = failover_status_retriever(host)
+            if result:
+                continue
+            if datetime.now(UTC) > timeout_ts:
+                raise TimeoutError
+            time.sleep(WAIT_FOR_SLEEP_SECS)
+        return result
+
+    def _asserter(
+        instances: list[compute_v1.Instance],
+        ssh_config: pathlib.Path,
+        interface_index: int | None = None,
+        timeout: timedelta | None = None,
+    ) -> None:
         states = Counter(
-            [cm_device_retriever(instance, password).get("failoverState", "unknown") for instance in instances],
+            [
+                _wait_for_status(
+                    instance=instance,
+                    ssh_config=ssh_config,
+                    interface_index=interface_index,
+                    timeout=timeout,
+                )
+                for instance in instances
+            ],
         )
         assert states["active"] == 1
         assert states["standby"] == len(instances) - 1
-        assert not states["unknown"]
+        assert [key for key in states if key not in ["active", "standby"]] == []
 
     return _asserter
 
 
 @pytest.fixture(scope="session")
-def all_standalone_asserter(
-    cm_device_retriever: Callable[[compute_v1.Instance, str | None], dict[str, Any]],
-) -> Callable[[list[compute_v1.Instance]], None]:
-    """Return an asserter function that verifies all instances are not in a failover group."""
+def all_active_asserter(
+    host_builder: Callable[[compute_v1.Instance, pathlib.Path, int | None], testinfra.host.Host],
+    failover_status_retriever: Callable[[testinfra.host.Host], str | None],
+) -> Callable[[list[compute_v1.Instance], pathlib.Path, int | None, timedelta | None], None]:
+    """Return an asserter function that verifies all BIG-IP's are in 'active' state."""
 
-    def _asserter(instances: list[compute_v1.Instance], password: str | None = None) -> None:
+    def _wait_for_status(
+        instance: compute_v1.Instance,
+        ssh_config: pathlib.Path,
+        interface_index: int | None = None,
+        timeout: timedelta | None = None,
+    ) -> str:
+        assert instance
+        assert ssh_config.exists()
+        timeout_ts = datetime.fromisoformat(instance.creation_timestamp) + (
+            timeout if timeout is not None else DEFAULT_WAIT_FOR_TIMEOUT
+        )
+        host = host_builder(instance, ssh_config, interface_index)
+        result = None
+        while result is None:
+            result = failover_status_retriever(host)
+            if result:
+                continue
+            if datetime.now(UTC) > timeout_ts:
+                raise TimeoutError
+            time.sleep(WAIT_FOR_SLEEP_SECS)
+        return result
+
+    def _asserter(
+        instances: list[compute_v1.Instance],
+        ssh_config: pathlib.Path,
+        interface_index: int | None = None,
+        timeout: timedelta | None = None,
+    ) -> None:
         states = Counter(
-            [cm_device_retriever(instance, password).get("failoverState", "unknown") for instance in instances],
+            [
+                _wait_for_status(
+                    instance=instance,
+                    ssh_config=ssh_config,
+                    interface_index=interface_index,
+                    timeout=timeout,
+                )
+                for instance in instances
+            ],
         )
-        assert not states["active"]
-        assert not states["standby"]
-        assert states["unknown"] == len(instances)
-
-    return _asserter
-
-
-@pytest.fixture(scope="session")
-def bigip_is_ready_asserter(
-    sys_ready_retriever: Callable[[compute_v1.Instance, str | None], dict[str, Any]],
-) -> Callable[[compute_v1.Instance], None]:
-    """Return an asserter function that verifies a BIG-IP instance is ready for use."""
-
-    def _asserter(instance: compute_v1.Instance, password: str | None = None) -> None:
-        result = sys_ready_retriever(instance, password)
-        assert result
-        entries = (
-            result.get("entries", {})
-            .get("https://localhost/mgmt/tm/sys/ready/0", {})
-            .get("nestedStats", {})
-            .get("entries", {})
-        )
-        assert entries
-        assert entries.get("configReady", {}).get("description", "no") == "yes"
-        assert entries.get("licenseReady", {}).get("description", "no") == "yes"
-        assert entries.get("provisionReady", {}).get("description", "no") == "yes"
+        assert states["active"] == len(instances)
+        assert [key for key in states if key != "active"] == []
 
     return _asserter
 
@@ -493,28 +612,28 @@ def networks_client() -> compute_v1.NetworksClient:
 
 
 @pytest.fixture(scope="session")
+def routers_client() -> compute_v1.RoutersClient:
+    """Return an initialized Compute Engine v1 Routers API client."""
+    return compute_v1.RoutersClient()
+
+
+@pytest.fixture(scope="session")
 def subnetworks_client() -> compute_v1.SubnetworksClient:
     """Return an initialized Compute Engine v1 Subnetworks API client."""
     return compute_v1.SubnetworksClient()
-
-
-def handle_extended_operation(operation: extended_operation.ExtendedOperation, timeout: int = 300) -> Any:  # noqa: ANN401
-    """Watch the operation and raise an error if it indicates a failure."""
-    result = operation.result(timeout=timeout)
-    if operation.error_code:
-        raise operation.exception() or RuntimeError(operation.error_message)
-    return result
 
 
 @pytest.fixture(scope="session")
 def network_builder(
     request: pytest.FixtureRequest,
     project_id: str,
+    region: str,
     networks_client: compute_v1.NetworksClient,
+    routers_client: compute_v1.RoutersClient,
 ) -> Callable[[str, str], str]:
     """Return a builder of global VPC networks."""
 
-    def _builder(name: str, description: str | None = None) -> str:
+    def _builder(name: str, description: str | None = None, enable_nat: bool | None = None) -> str:
         """Create a VPC network with given name, returning it's self-link, with automatic deletion after use."""
         assert name
         if description is None:
@@ -522,6 +641,16 @@ def network_builder(
 
         def _cleanup() -> None:
             if not skip_destroy_phase():
+                if enable_nat:
+                    handle_extended_operation(
+                        routers_client.delete(
+                            request=compute_v1.DeleteRouterRequest(
+                                router=name,
+                                project=project_id,
+                                region=region,
+                            ),
+                        ),
+                    )
                 handle_extended_operation(
                     networks_client.delete(
                         request=compute_v1.DeleteNetworkRequest(
@@ -553,7 +682,38 @@ def network_builder(
                 ),
             )
             self_link = f"https://www.googleapis.com/compute/v1/projects/{project_id}/global/networks/{name}"
-
+        if enable_nat:
+            try:
+                routers_client.get(
+                    request=compute_v1.GetRouterRequest(
+                        router=name,
+                        project=project_id,
+                        region=region,
+                    ),
+                )
+            except exceptions.NotFound:
+                handle_extended_operation(
+                    routers_client.insert(
+                        request=compute_v1.InsertRouterRequest(
+                            router_resource=compute_v1.Router(
+                                name=name,
+                                nats=[
+                                    compute_v1.RouterNat(
+                                        name=name,
+                                        endpoint_types=[
+                                            "ENDPOINT_TYPE_VM",
+                                        ],
+                                        nat_ip_allocate_option="AUTO_ONLY",
+                                        source_subnetwork_ip_ranges_to_nat="ALL_SUBNETWORKS_ALL_IP_RANGES",
+                                    ),
+                                ],
+                                network=self_link,
+                            ),
+                            project=project_id,
+                            region=region,
+                        ),
+                    ),
+                )
         request.addfinalizer(_cleanup)
         return self_link
 
@@ -711,13 +871,12 @@ def source_cidr() -> str:
 
 
 @pytest.fixture(scope="session")
-def allow_ingress_firewall_builder(
+def allow_iap_ingress_firewall_builder(
     request: pytest.FixtureRequest,
     project_id: str,
     firewalls_client: compute_v1.FirewallsClient,
-    source_cidr: str,
 ) -> Callable[[str, str], str]:
-    """Return a builder of VPC network firewalls that allow ingress to everything from the source address."""
+    """Return a builder of VPC network firewalls that allow ingress to everything from IAP sources."""
 
     def _builder(network: str, name: str) -> str:
         """Create a Firewall Rule on the network."""
@@ -743,7 +902,7 @@ def allow_ingress_firewall_builder(
                 request=compute_v1.InsertFirewallRequest(
                     firewall_resource=compute_v1.Firewall(
                         name=name,
-                        description="Allow ingress from testing workstation",
+                        description="Allow ingress from IAP",
                         direction="INGRESS",
                         priority=500,
                         network=network,
@@ -753,7 +912,7 @@ def allow_ingress_firewall_builder(
                             ),
                         ],
                         source_ranges=[
-                            source_cidr,
+                            "35.235.240.0/20",
                         ],
                     ),
                     project=project_id,
@@ -945,3 +1104,320 @@ def address_retriever(
         )
 
     return _retriever
+
+
+@pytest.fixture(scope="session")
+def ssh_key_pair(
+    pytestconfig: pytest.Config,
+) -> Generator[tuple[bytes, bytes]]:
+    """Return a cached SSH key pair if available, or create an ed25519 SSH key pair.
+
+    NOTE: If the environment variables TEST_SSH_PRIVATE_KEY_FILE and TEST_SSH_PUBLIC_KEY_FILE are not empty, the
+    contents of those files will be used in preference to generating a key pair.
+    """
+    cached_key_pair = pytestconfig.cache.get("terraform-google-f5-bigip-ha/ssh", None)
+    if cached_key_pair is None:
+        private_key_file = os.getenv("TEST_SSH_PRIVATE_KEY_FILE")
+        public_key_file = os.getenv("TEST_SSH_PUBLIC_KEY_FILE")
+        if private_key_file and public_key_file:
+            private_key = pathlib.Path(private_key_file).expanduser().read_bytes()
+            assert cryptography.hazmat.primitives.serialization.load_ssh_private_key(private_key, password=None)
+            public_key = pathlib.Path(public_key_file).expanduser().read_bytes()
+            assert cryptography.hazmat.primitives.serialization.load_ssh_public_key(public_key)
+        else:
+            key = ed25519.Ed25519PrivateKey.generate()
+            assert key
+            private_key = key.private_bytes(
+                encoding=cryptography.hazmat.primitives.serialization.Encoding.PEM,
+                format=cryptography.hazmat.primitives.serialization.PrivateFormat.OpenSSH,
+                encryption_algorithm=cryptography.hazmat.primitives.serialization.NoEncryption(),
+            )
+            assert private_key
+            public_key = key.public_key().public_bytes(
+                encoding=cryptography.hazmat.primitives.serialization.Encoding.OpenSSH,
+                format=cryptography.hazmat.primitives.serialization.PublicFormat.OpenSSH,
+            )
+            assert public_key
+        key_pair = (private_key, public_key)
+        cached_key_pair = (private_key.decode("utf-8"), public_key.decode("utf-8"))
+        pytestconfig.cache.set("f5-bigip-on-google-the-hard-way/ssh", cached_key_pair)
+    else:
+        key_pair = (
+            cached_key_pair[0].encode("utf-8"),
+            cached_key_pair[1].encode("utf-8"),
+        )
+    yield key_pair
+    if not skip_destroy_phase():
+        pytestconfig.cache.set("terraform-google-f5-bigip-ha/ssh", None)
+
+
+@pytest.fixture(scope="session")
+def ssh_private_key(ssh_key_pair: tuple[bytes, bytes]) -> bytes:
+    """Return the SSH private key as bytes."""
+    return ssh_key_pair[0]
+
+
+@pytest.fixture(scope="session")
+def ssh_public_key(ssh_key_pair: tuple[bytes, bytes]) -> bytes:
+    """Return the SSH public key as bytes."""
+    return ssh_key_pair[1]
+
+
+@pytest.fixture(scope="session")
+def ssh_private_key_file(ssh_private_key: bytes) -> Generator[pathlib.Path]:
+    """Create an SSH private key file that will be removed during context exit."""
+    assert ssh_private_key
+    with tempfile.NamedTemporaryFile(
+        mode="w+b",
+        prefix="bigip-the-hard-way-key",
+        suffix=None,
+        delete_on_close=False,
+        delete=True,
+    ) as private_key:
+        private_key.write(ssh_private_key)
+        private_key.close()
+        yield pathlib.Path(private_key.name)
+
+
+@pytest.fixture(scope="session")
+def iap_admin_client() -> iap_v1.IdentityAwareProxyAdminServiceClient:
+    """Return a reusable IAP v1 Admin Service API client."""
+    return iap_v1.IdentityAwareProxyAdminServiceClient()
+
+
+@pytest.fixture(scope="session")
+def iap_dest_group(
+    prefix: str,
+    project_id: str,
+    region: str,
+    current_account: str,
+    iap_admin_client: iap_v1.IdentityAwareProxyAdminServiceClient,
+) -> Generator[str]:
+    """Create an IAP TCP tunneling dest group that encompasses all CIDRs used in tests, with cleanup after yield."""
+    current_member = f"user:{current_account}"
+    try:
+        dest_group = iap_admin_client.get_tunnel_dest_group(
+            request=iap_v1.GetTunnelDestGroupRequest(
+                name=f"projects/{project_id}/iap_tunnel/locations/{region}/destGroups/{prefix}",
+            ),
+        )
+    except exceptions.NotFound:
+        dest_group = iap_admin_client.create_tunnel_dest_group(
+            request=iap_v1.CreateTunnelDestGroupRequest(
+                tunnel_dest_group_id=prefix,
+                parent=f"projects/{project_id}/iap_tunnel/locations/{region}",
+                tunnel_dest_group=iap_v1.TunnelDestGroup(
+                    name=prefix,
+                    cidrs=[str(ALL_NETWORKS_CIDR)],
+                ),
+            ),
+        )
+    policy = iap_admin_client.get_iam_policy(
+        request=iam_policy_pb2.GetIamPolicyRequest(
+            resource=dest_group.name,
+        ),
+    )
+    try:
+        binding = next(binding for binding in policy.bindings if binding.role == "roles/iap.tunnelResourceAccessor")
+        if current_member not in binding.members:
+            binding.members.append(current_member)
+            iap_admin_client.set_iam_policy(
+                request=iam_policy_pb2.SetIamPolicyRequest(
+                    resource=dest_group.name,
+                    policy=policy,
+                ),
+            )
+    except StopIteration:
+        policy.bindings.append(
+            policy_pb2.Binding(
+                role="roles/iap.tunnelResourceAccessor",
+                members=[current_member],
+            ),
+        )
+        iap_admin_client.set_iam_policy(
+            request=iam_policy_pb2.SetIamPolicyRequest(
+                resource=dest_group.name,
+                policy=policy,
+            ),
+        )
+    yield dest_group.name
+    if not skip_destroy_phase():
+        policy = iap_admin_client.get_iam_policy(
+            request=iam_policy_pb2.GetIamPolicyRequest(
+                resource=dest_group.name,
+            ),
+        )
+        try:
+            binding = next(binding for binding in policy.bindings if binding.role == "roles/iap.tunnelResourceAccessor")
+            if current_member in binding.members:
+                binding.members.remove(current_member)
+                iap_admin_client.set_iam_policy(
+                    request=iam_policy_pb2.SetIamPolicyRequest(
+                        resource=dest_group.name,
+                        policy=policy,
+                    ),
+                )
+        except StopIteration:
+            pass
+        iap_admin_client.delete_tunnel_dest_group(
+            request=iap_v1.DeleteTunnelDestGroupRequest(
+                name=dest_group.name,
+            ),
+        )
+
+
+@pytest.fixture(scope="session")
+def ssh_config_builder(
+    project_id: str,
+    region: str,
+    ssh_private_key_file: pathlib.Path,
+    iap_dest_group: str,
+) -> Callable[[str], Generator[pathlib.Path]]:
+    """Return a function to create an SSH config file to use for python test authentication."""
+
+    def _builder(network: str) -> Generator[pathlib.Path]:
+        data = f"""Host *
+\tUser admin
+\tCheckHostIP no
+\tIdentitiesOnly no
+\tIdentityFile {ssh_private_key_file.as_posix()}
+\tPasswordAuthentication yes
+\tPreferredAuthentications publickey,password
+\tProxyCommand gcloud compute start-iap-tunnel %h %p --listen-on-stdin --dest-group {iap_dest_group.rsplit("/", maxsplit=1)[-1]} --network {network} --region {region} --project {project_id}
+\tUserKnownHostsFile /dev/null
+\tStrictHostKeyChecking no
+"""  # noqa: E501
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix="ssh_config",
+            suffix=None,
+            encoding="utf-8",
+            delete_on_close=False,
+            delete=True,
+        ) as config_file:
+            config_file.write(data)
+            config_file.close()
+            yield pathlib.Path(config_file.name)
+
+    return _builder
+
+
+@pytest.fixture(scope="session")
+def projects_client() -> compute_v1.ProjectsClient:
+    """Return an initialized Compute Engine v1 Projects API client."""
+    return compute_v1.ProjectsClient()
+
+
+@pytest.fixture(scope="session")
+def get_project_metadata(
+    projects_client: compute_v1.ProjectsClient,
+    project_id: str,
+) -> Callable[[], compute_v1.Metadata]:
+    """Return a function to get latest project metadata."""
+
+    def _retriever() -> compute_v1.Metadata:
+        project = projects_client.get(
+            request=compute_v1.GetProjectRequest(
+                project=project_id,
+            ),
+        )
+        assert project
+        assert project.common_instance_metadata
+        return project.common_instance_metadata
+
+    return _retriever
+
+
+@pytest.fixture(scope="session")
+def set_project_metadata(
+    projects_client: compute_v1.ProjectsClient,
+    project_id: str,
+) -> Callable[[compute_v1.Metadata], None]:
+    """Return a function to update project metadata."""
+
+    def _setter(metadata: compute_v1.Metadata) -> None:
+        handle_extended_operation(
+            projects_client.set_common_instance_metadata(
+                request=compute_v1.SetCommonInstanceMetadataProjectRequest(
+                    metadata_resource=metadata,
+                    project=project_id,
+                ),
+            ),
+        )
+
+    return _setter
+
+
+def add_ssh_key_to_metadata(metadata: compute_v1.Metadata, ssh_key_entry: str) -> bool:
+    """Add the provided key entry to metadata, returning bool flag if the metadata was changed."""
+    ssh_keys = [
+        entry
+        for sublist in [item.value.splitlines() for item in metadata.items if item.key == "ssh-keys"]
+        for entry in sublist
+    ]
+    # Is the key already present?
+    if any(key == ssh_key_entry for key in ssh_keys):
+        return False
+    ssh_keys.append(ssh_key_entry)
+    metadata.items = [item for item in metadata.items if item.key != "ssh-keys"]
+    metadata.items.append(compute_v1.Items(key="ssh-keys", value="\n".join(ssh_keys)))
+    return True
+
+
+def remove_ssh_key_from_metadata(metadata: compute_v1.Metadata, ssh_key_entry: str) -> bool:
+    """Remove the provided key entry from metadata, returning bool flag if the metadata was changed."""
+    ssh_keys = [
+        entry
+        for sublist in [item.value.splitlines() for item in metadata.items if item.key == "ssh-keys"]
+        for entry in sublist
+    ]
+    # Nothing to do if the provided key is not present
+    if not any(key == ssh_key_entry for key in ssh_keys):
+        return False
+    ssh_keys = [key for key in ssh_keys if key != ssh_key_entry]
+    metadata.items = [item for item in metadata.items if item.key != "ssh-keys"]
+    if len(ssh_keys) > 0:
+        metadata.items.append(compute_v1.Items(key="ssh-keys", value="\n".join(ssh_keys)))
+    return True
+
+
+@pytest.fixture(scope="session")
+def project_metadata_ssh_key(
+    tmp_path_factory: pytest.TempPathFactory,
+    get_project_metadata: Callable[[], compute_v1.Metadata],
+    set_project_metadata: Callable[[compute_v1.Metadata], None],
+    ssh_public_key: bytes,
+) -> Generator[None]:
+    """Add an SSH key to the project with removal after context is completed."""
+    lock = tmp_path_factory.getbasetemp().parent.joinpath("metadata.lck")
+    with FileLock(lock.as_posix()):
+        new_key_entry = f"admin:{ssh_public_key.decode(encoding='utf-8').strip()}"
+        metadata = get_project_metadata()
+        if add_ssh_key_to_metadata(metadata=metadata, ssh_key_entry=new_key_entry):
+            set_project_metadata(metadata)
+    yield
+    if not skip_destroy_phase():
+        with FileLock(lock.as_posix()):
+            metadata = get_project_metadata()
+            if remove_ssh_key_from_metadata(metadata=metadata, ssh_key_entry=new_key_entry):
+                set_project_metadata(metadata)
+
+
+@pytest.fixture(scope="session")
+def current_account() -> str:
+    """Return the current Google account determined using default credential discovery."""
+    credentials, _ = google.auth.default()
+    assert credentials
+    # Only handling user accounts for now
+    assert isinstance(credentials, google.oauth2.credentials.Credentials)
+    credentials = cast("google.oauth2.credentials.Credentials", credentials)
+    if credentials.token_state != google.auth.credentials.TokenState.FRESH:
+        credentials.refresh(google.auth.transport.requests.Request())
+    info = google.oauth2.id_token.verify_oauth2_token(
+        credentials.id_token,
+        google.auth.transport.requests.Request(),
+    )
+    assert info
+    assert isinstance(info, Mapping)
+    assert info["email"]
+    return info["email"]

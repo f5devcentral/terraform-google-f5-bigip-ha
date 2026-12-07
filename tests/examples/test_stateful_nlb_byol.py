@@ -49,14 +49,27 @@ def subnet_self_links(
     subnet_ranges: list[ipaddress.IPv4Network],
     network_builder: Callable[..., str],
     subnet_builder: Callable[..., str],
+    allow_iap_ingress_firewall_builder: Callable[..., str],
 ) -> list[str]:
     """Create testing VPC subnets for external, management, and internal interfaces, returning their self-links."""
     subnets: list[str] = []
     for i, cidr in enumerate(subnet_ranges):
         vpc_name = f"{fixture_name}-{i}"
-        network_self_link = network_builder(name=vpc_name)
+        network_self_link = network_builder(name=vpc_name, enable_nat=i == 1)
         subnets.append(subnet_builder(name=vpc_name, cidr=str(cidr), network_self_link=network_self_link))
+        # Add support for IAP tunneling to management VPC
+        if i == 1:
+            allow_iap_ingress_firewall_builder(network=network_self_link, name=vpc_name)
     return subnets
+
+
+@pytest.fixture(scope="module")
+def ssh_config(
+    fixture_name: str,
+    ssh_config_builder: Callable[[str], Generator[pathlib.Path]],
+) -> Generator[pathlib.Path]:
+    """Return the path of an SSH config file to use for this test scenario."""
+    yield from ssh_config_builder(f"{fixture_name}-1")
 
 
 @pytest.fixture(scope="module")
@@ -69,6 +82,7 @@ def fixture_output(  # noqa: PLR0917
     fixture_labels: dict[str, str],
     license_keys_retriever: Callable[[str], list[str]],
     subnet_self_links: list[str],
+    project_metadata_ssh_key: None,  # noqa: ARG001 # Test case depends on SSH public key being in project metadata
 ) -> Generator[dict[str, Any]]:
     """Create the example resources."""
     with run_tf_in_workspace(
@@ -81,21 +95,17 @@ def fixture_output(  # noqa: PLR0917
             "interfaces": [
                 {
                     "subnet_id": self_link,
-                    "public_ip": i == 1,  # Make sure there's a public IP assigned to management for testing
                 }
-                for i, self_link in enumerate(subnet_self_links)
+                for self_link in subnet_self_links
             ],
             "allowlist_cidrs": [
                 source_cidr,
             ],
             "license_keys": license_keys_retriever(FIXTURE_NAME),
             "metadata": {
-                "block-project-ssh-keys": "TRUE",
+                "block-project-ssh-keys": "FALSE",
                 "enable-guest-attributes": "TRUE",
             },
-            "mgmt_allowlist_cidrs": [
-                source_cidr,
-            ],
         },
     ) as output:
         yield output
@@ -144,15 +154,15 @@ def test_output_values(
 
 
 def test_instances(
-    bigip_is_ready_asserter: Callable[..., None],
+    wait_for_is_ready: Callable[..., None],
     active_standby_asserter: Callable[..., None],
-    admin_password: str,
     instances: list[compute_v1.Instance],
+    ssh_config: pathlib.Path,
 ) -> None:
     """Raise an AssertionError if the instances do not match expectations."""
     for instance in instances:
-        bigip_is_ready_asserter(instance=instance, password=admin_password)
-    active_standby_asserter(instances=instances, password=admin_password)
+        wait_for_is_ready(instance=instance, ssh_config=ssh_config)
+    active_standby_asserter(instances=instances, ssh_config=ssh_config)
 
 
 def test_vip(

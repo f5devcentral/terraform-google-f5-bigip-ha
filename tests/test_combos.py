@@ -74,14 +74,11 @@ def sa_email(service_account_builder: Callable[..., str], fixture_name: str) -> 
 
 
 @pytest.fixture(scope="module")
-def fixture_metadata(
-    source_cidr: str,
-) -> dict[str, str]:
-    """Return a metadata dictionary with block-project-ssh-keys enabled, guest-attributes enabled, and a source CIDR."""
+def fixture_metadata() -> dict[str, str]:
+    """Return a metadata dictionary with block-project-ssh-keys disabled, and guest-attributes enabled."""
     return {
-        "block-project-ssh-keys": "TRUE",
+        "block-project-ssh-keys": "FALSE",
         "enable-guest-attributes": "TRUE",
-        "source-cidr": source_cidr,
     }
 
 
@@ -99,7 +96,7 @@ def subnet_self_links(
     subnet_ranges: list[ipaddress.IPv4Network],
     network_builder: Callable[..., str],
     subnet_builder: Callable[..., str],
-    allow_ingress_firewall_builder: Callable[..., str],
+    allow_iap_ingress_firewall_builder: Callable[..., str],
 ) -> list[str]:
     """Create testing VPC subnets for external and management interfaces, returning their self-links.
 
@@ -108,11 +105,21 @@ def subnet_self_links(
     subnets: list[str] = []
     for i, cidr in enumerate(subnet_ranges[:MAX_NIC_COUNT]):
         vpc_name = f"{fixture_name}-{i}"
-        network_self_link = network_builder(name=vpc_name)
-        if i <= 1:
-            allow_ingress_firewall_builder(network=network_self_link, name=vpc_name)
+        network_self_link = network_builder(name=vpc_name, enable_nat=i == 1)
         subnets.append(subnet_builder(name=vpc_name, cidr=str(cidr), network_self_link=network_self_link))
+        # Add support for IAP tunneling to management VPC
+        if min(len(subnet_ranges) - 1, 1) == i:
+            allow_iap_ingress_firewall_builder(network=network_self_link, name=vpc_name)
     return subnets
+
+
+@pytest.fixture(scope="module")
+def ssh_config(
+    fixture_name: str,
+    ssh_config_builder: Callable[[str], Generator[pathlib.Path]],
+) -> Generator[pathlib.Path]:
+    """Return the path of an SSH config file to use for this test scenario."""
+    yield from ssh_config_builder(f"{fixture_name}-1")
 
 
 @pytest.fixture(scope="module")
@@ -155,10 +162,8 @@ def scenario(
         "interfaces": [
             {
                 "subnet_id": self_link,
-                "public_ip": i == min(scenario.nic_count - 1, 1),
             }
-            for i, self_link in enumerate(subnet_self_links)
-            if i < scenario.nic_count
+            for self_link in subnet_self_links[: scenario.nic_count]
         ],
     }
     return scenario
@@ -168,6 +173,7 @@ def scenario(
 def fixture_output(
     fixture_dir: Callable[[str], pathlib.Path],
     scenario: Scenario,
+    project_metadata_ssh_key: None,  # noqa: ARG001 # Test case depends on SSH public key being in project metadata
 ) -> Generator[tuple[Scenario, dict[str, Any]]]:
     """Create a Compute Engine instance template for a test scenario."""
     with run_tf_in_workspace(
@@ -221,8 +227,7 @@ def test_output_values(
         assert re.search(f"projects/{project_id}/zones/{region}-[a-z]/instances/{name}$", self_links[name])
         assert name in names
         assert name in public_mgmt_ips
-        public_mgmt_ip = ipaddress.IPv4Address(public_mgmt_ips[name])
-        assert not public_mgmt_ip.is_private
+        assert not public_mgmt_ips[name]
         assert name in private_mgmt_ips
         private_mgmt_ip = ipaddress.IPv4Address(private_mgmt_ips[name])
         assert private_mgmt_ip.is_private
@@ -238,7 +243,7 @@ def test_output_values(
 
 def test_instances(  # noqa: PLR0917
     guest_attributes_asserter: Callable[..., None],
-    bigip_is_ready_asserter: Callable[..., None],
+    wait_for_is_ready: Callable[..., None],
     active_standby_asserter: Callable[..., None],
     instances: list[compute_v1.Instance],
     sa_email: str,
@@ -246,6 +251,7 @@ def test_instances(  # noqa: PLR0917
     fixture_metadata: dict[str, str],
     fixture_output: tuple[Scenario, dict[str, Any]],
     subnet_ranges: list[ipaddress.IPv4Network],
+    ssh_config: pathlib.Path,
 ) -> None:
     """Raise an AssertionError if the instances do not match expectations."""
     scenario = fixture_output[0]
@@ -284,8 +290,8 @@ def test_instances(  # noqa: PLR0917
         default_assert_shielded_instance_integrity_policy(instance.shielded_instance_integrity_policy)
         default_assert_customer_encryption_key(instance.source_machine_image_encryption_key)
         default_assert_tags(instance.tags, expected_tags=[cluster_tag])
-        bigip_is_ready_asserter(instance=instance)
-    active_standby_asserter(instances=instances)
+        wait_for_is_ready(instance=instance, ssh_config=ssh_config)
+    active_standby_asserter(instances=instances, ssh_config=ssh_config)
 
 
 def test_dsc_control_plane_addresses(
