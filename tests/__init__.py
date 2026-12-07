@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Generator, MutableMapping, MutableSequence
 from contextlib import contextmanager
 from datetime import timedelta
@@ -19,6 +20,7 @@ import jsonschema
 import referencing
 import requests
 import yaml
+lazy from google.api_core import extended_operation
 lazy from google.cloud import compute_v1
 
 type AsserterFunc = Callable[[int | str | None], None]
@@ -58,9 +60,10 @@ DEFAULT_INSTANCE_NIC_TYPE = "VIRTIO_NET"
 DEFAULT_INSTANCE_SERVICE_ACCOUNT_EMAIL_PATTERN = re.compile(
     r"(?:[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam|[0-9]+-compute@developer)\.gserviceaccount\.com$",
 )
-
+DEFAULT_ADDRESS_DESCRIPTION_PATTERN = re.compile(r"^Reserved (?:control|data)-plane address for BIG-IP instance")
 DEFAULT_WAIT_FOR_TIMEOUT = timedelta(seconds=1200)
 DEFAULT_REQUESTS_TIMEOUT = (30, 10)
+WAIT_FOR_SLEEP_SECS = 10
 
 
 def _schema_fetcher(uri: str) -> referencing.Resource:
@@ -505,12 +508,7 @@ def default_assert_network_interfaces(
     else:
         assert len(network_interfaces) > 1
     for i, network_interface in enumerate(network_interfaces):
-        # NOTE: Most scenarios assign public IP address on eth1 for verification, which is NOT the module default.
-        assert len(network_interface.access_configs) == (1 if i == min(len(network_interfaces) - 1, 1) else 0)
-        for access_config in network_interface.access_configs:
-            public_ip = ipaddress.IPv4Address(access_config.nat_i_p)
-            assert public_ip
-            assert not public_ip.is_private
+        assert len(network_interface.access_configs) == 0
         assert len(network_interface.alias_ip_ranges) == 0
         assert len(network_interface.ipv6_access_configs) == 0
         assert not network_interface.ipv6_address
@@ -715,3 +713,94 @@ def scenario_generator(
             reverse=True,
         )
     ]
+
+
+def default_assert_address(
+    address: compute_v1.Address,
+    description_asserter: AsserterFunc | None = None,
+    expected_subnet: str | None = None,
+) -> None:
+    """Raise an AssertionError if the Address does not meet expectations."""
+    if description_asserter is None:
+        description_asserter = re_asserter_builder(DEFAULT_ADDRESS_DESCRIPTION_PATTERN)
+    assert address
+    description_asserter(address.description)
+    assert address.address_type == "INTERNAL"
+    assert address.purpose == "GCE_ENDPOINT"
+    if expected_subnet:
+        assert address.subnetwork.endswith(expected_subnet)
+
+
+def default_assert_mgt_sync_firewall(
+    firewall: compute_v1.Firewall,
+    expected_network: str | None = None,
+    expected_tags: list[str] | None = None,
+) -> None:
+    """Raise an AssertionError if the firewall does not meet mgt_sync expectations."""
+    assert firewall
+    assert firewall.description == "BIG-IP ConfigSync support on management network"
+    assert not firewall.disabled
+    assert firewall.priority == 1000  # noqa: PLR2004
+    assert firewall.direction == "INGRESS"
+    assert firewall.allowed
+    assert len(firewall.allowed) == 1
+    for rule in firewall.allowed:
+        assert rule
+        assert rule.I_p_protocol == "tcp"
+        assert rule.ports
+        assert rule.ports == ["443"]
+    assert not firewall.denied
+    assert not firewall.destination_ranges
+    assert not firewall.source_ranges
+    assert not firewall.source_service_accounts
+    assert not firewall.target_service_accounts
+    if expected_network:
+        assert firewall.network.endswith(expected_network)
+    if expected_tags:
+        assert firewall.source_tags
+        assert all(tag in firewall.source_tags for tag in expected_tags)
+        assert firewall.target_tags
+        assert all(tag in firewall.target_tags for tag in expected_tags)
+
+
+def default_assert_data_sync_firewall(
+    firewall: compute_v1.Firewall,
+    expected_network: str | None = None,
+    expected_tags: list[str] | None = None,
+) -> None:
+    """Verify the expected firewall rule meets expectations."""
+    assert firewall
+    assert firewall.description == "BIG-IP ConfigSync support on data-plane network"
+    assert not firewall.disabled
+    assert firewall.priority == 1000  # noqa: PLR2004
+    assert firewall.direction == "INGRESS"
+    assert firewall.allowed
+    assert len(firewall.allowed) == 2  # noqa: PLR2004
+    for rule in firewall.allowed:
+        assert rule
+        assert rule.I_p_protocol in ["tcp", "udp"]
+        assert rule.ports
+        if rule.I_p_protocol == "tcp":
+            assert Counter(rule.ports) == Counter(["443", "4353"])
+        else:
+            assert rule.ports == ["1026"]
+    assert not firewall.denied
+    assert not firewall.destination_ranges
+    assert not firewall.source_ranges
+    assert not firewall.source_service_accounts
+    assert not firewall.target_service_accounts
+    if expected_network:
+        assert firewall.network.endswith(expected_network)
+    if expected_tags:
+        assert firewall.source_tags
+        assert all(tag in firewall.source_tags for tag in expected_tags)
+        assert firewall.target_tags
+        assert all(tag in firewall.target_tags for tag in expected_tags)
+
+
+def handle_extended_operation(operation: extended_operation.ExtendedOperation, timeout: int = 300) -> Any:  # noqa: ANN401
+    """Watch the operation and raise an error if it indicates a failure."""
+    result = operation.result(timeout=timeout)
+    if operation.error_code:
+        raise operation.exception() or RuntimeError(operation.error_message)
+    return result

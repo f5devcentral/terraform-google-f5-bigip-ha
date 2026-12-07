@@ -8,7 +8,14 @@ import pytest
 import requests
 lazy from google.cloud import compute_v1
 
-from tests import DEFAULT_REQUESTS_TIMEOUT, DEFAULT_TARGET_SIZE, run_tf_in_workspace
+from tests import (
+    DEFAULT_REQUESTS_TIMEOUT,
+    DEFAULT_TARGET_SIZE,
+    default_assert_address,
+    default_assert_data_sync_firewall,
+    default_assert_mgt_sync_firewall,
+    run_tf_in_workspace,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -42,14 +49,27 @@ def subnet_self_links(
     subnet_ranges: list[ipaddress.IPv4Network],
     network_builder: Callable[..., str],
     subnet_builder: Callable[..., str],
+    allow_iap_ingress_firewall_builder: Callable[..., str],
 ) -> list[str]:
     """Create testing VPC subnets for external, management, and internal interfaces, returning their self-links."""
     subnets: list[str] = []
     for i, cidr in enumerate(subnet_ranges):
         vpc_name = f"{fixture_name}-{i}"
-        network_self_link = network_builder(name=vpc_name)
+        network_self_link = network_builder(name=vpc_name, enable_nat=i == 1)
         subnets.append(subnet_builder(name=vpc_name, cidr=str(cidr), network_self_link=network_self_link))
+        # Add support for IAP tunneling to management VPC
+        if i == 1:
+            allow_iap_ingress_firewall_builder(network=network_self_link, name=vpc_name)
     return subnets
+
+
+@pytest.fixture(scope="module")
+def ssh_config(
+    fixture_name: str,
+    ssh_config_builder: Callable[[str], Generator[pathlib.Path]],
+) -> Generator[pathlib.Path]:
+    """Return the path of an SSH config file to use for this test scenario."""
+    yield from ssh_config_builder(f"{fixture_name}-1")
 
 
 @pytest.fixture(scope="module")
@@ -61,6 +81,7 @@ def fixture_output(  # noqa: PLR0917
     fixture_name: str,
     fixture_labels: dict[str, str],
     subnet_self_links: list[str],
+    project_metadata_ssh_key: None,  # noqa: ARG001 # Test case depends on SSH public key being in project metadata
 ) -> Generator[dict[str, Any]]:
     """Create the example resources."""
     with run_tf_in_workspace(
@@ -73,20 +94,16 @@ def fixture_output(  # noqa: PLR0917
             "interfaces": [
                 {
                     "subnet_id": self_link,
-                    "public_ip": i == 1,  # Make sure there's a public IP assigned to management for testing
                 }
-                for i, self_link in enumerate(subnet_self_links)
+                for self_link in subnet_self_links
             ],
             "allowlist_cidrs": [
                 source_cidr,
             ],
             "metadata": {
-                "block-project-ssh-keys": "TRUE",
+                "block-project-ssh-keys": "FALSE",
                 "enable-guest-attributes": "TRUE",
             },
-            "mgmt_allowlist_cidrs": [
-                source_cidr,
-            ],
         },
     ) as output:
         yield output
@@ -135,15 +152,15 @@ def test_output_values(
 
 
 def test_instances(
-    bigip_is_ready_asserter: Callable[..., None],
+    wait_for_is_ready: Callable[..., None],
     active_standby_asserter: Callable[..., None],
-    admin_password: str,
     instances: list[compute_v1.Instance],
+    ssh_config: pathlib.Path,
 ) -> None:
     """Raise an AssertionError if the instances do not match expectations."""
     for instance in instances:
-        bigip_is_ready_asserter(instance=instance, password=admin_password)
-    active_standby_asserter(instances=instances, password=admin_password)
+        wait_for_is_ready(instance=instance, ssh_config=ssh_config)
+    active_standby_asserter(instances=instances, ssh_config=ssh_config)
 
 
 def test_vip(
@@ -162,3 +179,51 @@ def test_vip(
     response = requests.get(url=f"https://{vip}/", verify=False, timeout=DEFAULT_REQUESTS_TIMEOUT)
     assert response.status_code == requests.codes["ok"]
     assert response.json()
+
+
+def test_dsc_control_plane_addresses(
+    subnet_self_links: list[str],
+    fixture_output: dict[str, Any],
+    address_retriever: Callable[[str], compute_v1.Address],
+) -> None:
+    """Raise an AssertionError if the expected reserved address does not meet expectations."""
+    assert fixture_output is not None
+    self_links = cast("dict[str, str]", fixture_output["self_links"])
+    assert self_links
+    assert len(self_links) == DEFAULT_TARGET_SIZE
+    for name in [self_link.split("/")[-1] for self_link in self_links]:
+        address = address_retriever(f"{name}-dsc-cp")
+        default_assert_address(address, expected_subnet=subnet_self_links[1])
+
+
+def test_dsc_data_plane_addresses(
+    subnet_self_links: list[str],
+    fixture_output: dict[str, Any],
+    address_retriever: Callable[[str], compute_v1.Address],
+) -> None:
+    """Raise an AssertionError if the expected reserved address does not meet expectations."""
+    assert fixture_output is not None
+    self_links = cast("dict[str, str]", fixture_output["self_links"])
+    assert self_links
+    assert len(self_links) == DEFAULT_TARGET_SIZE
+    for name in [self_link.split("/")[-1] for self_link in self_links]:
+        address = address_retriever(f"{name}-dsc-dp")
+        default_assert_address(address, expected_subnet=subnet_self_links[0])
+
+
+def test_mgt_sync_firewall(
+    fixture_name: str,
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the mgt_sync firewall rule does not meet expectations."""
+    firewall = firewall_retriever(f"{fixture_name}-allow-dsc-mgmt")
+    default_assert_mgt_sync_firewall(firewall, expected_network=f"{fixture_name}-1")
+
+
+def test_data_sync_firewall(
+    fixture_name: str,
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the data_sync firewall rule does not meet expectations."""
+    firewall = firewall_retriever(f"{fixture_name}-allow-dsc-data")
+    default_assert_data_sync_firewall(firewall, expected_network=f"{fixture_name}-0")

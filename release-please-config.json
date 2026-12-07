@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/refs/heads/main/schemas/config.json",
+  "release-type": "terraform-module",
+  "bump-minor-pre-major": true,
+  "bump-patch-for-minor-pre-major": false,
+  "bootstrap-sha": "",
+  "packages": {
+    ".": {
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "examples/stateful-nlb/main.tf"
+        },
+        {
+          "type": "generic",
+          "path": "examples/stateful-nlb-byol/main.tf"
+        },
+        {
+          "type": "generic",
+          "path": "examples/stateless-nlb/main.tf"
+        }
+      ]
+    }
+  }
+}

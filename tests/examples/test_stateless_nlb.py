@@ -10,7 +10,11 @@ import requests
 from google.cloud import compute_v1
 
 from tests import DEFAULT_REQUESTS_TIMEOUT, DEFAULT_TARGET_SIZE, run_tf_in_workspace
-from tests.stateless import DEFAULT_INSTANCE_GROUP_MANAGER_SELF_LINK_PATTERN, DEFAULT_INSTANCE_GROUP_SELF_LINK_PATTERN
+from tests.stateless import (
+    DEFAULT_INSTANCE_GROUP_MANAGER_SELF_LINK_PATTERN,
+    DEFAULT_INSTANCE_GROUP_SELF_LINK_PATTERN,
+    default_assert_livez_firewall,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -31,6 +35,12 @@ def fixture_labels(fixture_name: str, labels: dict[str, str]) -> dict[str, str]:
 
 
 @pytest.fixture(scope="module")
+def sa_email(project_id: str, fixture_name: str) -> str:
+    """Return the service account email for this test case."""
+    return f"{fixture_name}@{project_id}.iam.gserviceaccount.com"
+
+
+@pytest.fixture(scope="module")
 def subnet_ranges(
     subnet_ranges_builder: Callable[[int | None], list[ipaddress.IPv4Network]],
 ) -> list[ipaddress.IPv4Network]:
@@ -44,14 +54,27 @@ def subnet_self_links(
     subnet_ranges: list[ipaddress.IPv4Network],
     network_builder: Callable[..., str],
     subnet_builder: Callable[..., str],
+    allow_iap_ingress_firewall_builder: Callable[..., str],
 ) -> list[str]:
     """Create testing VPC subnets for external, management, and internal interfaces, returning their self-links."""
     subnets: list[str] = []
     for i, cidr in enumerate(subnet_ranges):
         vpc_name = f"{fixture_name}-{i}"
-        network_self_link = network_builder(name=vpc_name)
+        network_self_link = network_builder(name=vpc_name, enable_nat=i == 1)
         subnets.append(subnet_builder(name=vpc_name, cidr=str(cidr), network_self_link=network_self_link))
+        # Add support for IAP tunneling to management VPC
+        if i == 1:
+            allow_iap_ingress_firewall_builder(network=network_self_link, name=vpc_name)
     return subnets
+
+
+@pytest.fixture(scope="module")
+def ssh_config(
+    fixture_name: str,
+    ssh_config_builder: Callable[[str], Generator[pathlib.Path]],
+) -> Generator[pathlib.Path]:
+    """Return the path of an SSH config file to use for this test scenario."""
+    yield from ssh_config_builder(f"{fixture_name}-1")
 
 
 @pytest.fixture(scope="module")
@@ -64,6 +87,7 @@ def fixture_output(  # noqa: PLR0917
     fixture_labels: dict[str, str],
     subnet_self_links: list[str],
     wait_for_instance_group_manager_deleted: Callable[..., None],
+    project_metadata_ssh_key: None,  # noqa: ARG001 # Test case depends on SSH public key being in project metadata
 ) -> Generator[dict[str, Any]]:
     """Create the example resources."""
     with run_tf_in_workspace(
@@ -76,20 +100,16 @@ def fixture_output(  # noqa: PLR0917
             "interfaces": [
                 {
                     "subnet_id": self_link,
-                    "public_ip": i == 1,  # Make sure there's a public IP assigned to management for testing
                 }
-                for i, self_link in enumerate(subnet_self_links)
+                for self_link in subnet_self_links
             ],
             "allowlist_cidrs": [
                 source_cidr,
             ],
             "metadata": {
-                "block-project-ssh-keys": "TRUE",
+                "block-project-ssh-keys": "FALSE",
                 "enable-guest-attributes": "TRUE",
             },
-            "mgmt_allowlist_cidrs": [
-                source_cidr,
-            ],
         },
     ) as output:
         self_link = cast("str", output["instance_group_manager"])
@@ -166,15 +186,15 @@ def test_output_values(
 
 
 def test_instances(
-    bigip_is_ready_asserter: Callable[..., None],
-    all_standalone_asserter: Callable[..., None],
-    admin_password: str,
+    wait_for_is_ready: Callable[..., None],
+    all_active_asserter: Callable[..., None],
     instances: list[compute_v1.Instance],
+    ssh_config: pathlib.Path,
 ) -> None:
     """Raise an AssertionError if the instances do not match expectations."""
     for instance in instances:
-        bigip_is_ready_asserter(instance=instance, password=admin_password)
-    all_standalone_asserter(instances=instances, password=admin_password)
+        wait_for_is_ready(instance=instance, ssh_config=ssh_config)
+    all_active_asserter(instances=instances, ssh_config=ssh_config)
 
 
 def test_vip(
@@ -193,3 +213,13 @@ def test_vip(
     response = requests.get(url=f"https://{vip}/", verify=False, timeout=DEFAULT_REQUESTS_TIMEOUT)
     assert response.status_code == requests.codes["ok"]
     assert response.json()
+
+
+def test_livez_firewall(
+    fixture_name: str,
+    sa_email: str,
+    firewall_retriever: Callable[[str], compute_v1.Firewall],
+) -> None:
+    """Raise an AssertionError if the mgt_sync firewall rule does not meet expectations."""
+    firewall = firewall_retriever(f"{fixture_name}-allow-livez")
+    default_assert_livez_firewall(firewall, expected_network=f"{fixture_name}-0", expected_sa=sa_email)

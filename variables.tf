@@ -370,3 +370,16 @@ variable "instances" {
   hostname, primary and/or Alias IPs associated with the instance.
   EOD
 }
+
+variable "disable_firewall_creation" {
+  type        = bool
+  default     = false
+  description = <<-EOD
+  Set to true prevent creation of firewall rules in support of BIG-IP Config Sync and failover. When false (default),
+  Firewall Rules will be created to allow bi-directional communication between BIG-IP instances with the same network
+  tag on management network (TCP:443), and first data-plane network (TCP:443, TCP:4353, UDP:1026).
+
+  Set the value to true if you have existing Firewall Rule(s) that meet these requirements, or if a different team
+  manages Firewall Rules/Policies.
+  EOD
+}
