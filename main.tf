@@ -219,6 +219,7 @@ resource "google_compute_instance" "bigip" {
 # DSC requires BIG-IP instances to communicate via HTTPS management port on
 # control-plane network.
 resource "google_compute_firewall" "mgt_sync" {
+  for_each    = var.disable_firewall_creation ? {} : { enabled = true }
   project     = data.google_compute_subnetwork.subnets[tostring(var.management_interface_index)].project
   name        = format("%s-allow-dsc-mgmt", var.prefix)
   network     = data.google_compute_subnetwork.subnets[tostring(var.management_interface_index)].network
@@ -237,6 +238,7 @@ resource "google_compute_firewall" "mgt_sync" {
 # DSC requires BIG-IP instances to communicate via known ports on data-plane
 # network.
 resource "google_compute_firewall" "data_sync" {
+  for_each    = var.disable_firewall_creation ? {} : { enabled = true }
   project     = data.google_compute_subnetwork.subnets[tostring(local.dsc_data_plane_index)].project
   name        = format("%s-allow-dsc-data", var.prefix)
   network     = data.google_compute_subnetwork.subnets[tostring(local.dsc_data_plane_index)].network
