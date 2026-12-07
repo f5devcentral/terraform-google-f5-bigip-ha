@@ -100,7 +100,7 @@ locals {
         i == local.dsc_data_plane_index ? try(google_compute_address.dsc_data_plane[name].address, null) : null,
         "unspecified",
       )
-      private_ip_secondary = try(var.instances[name].interfaces[i], {})
+      private_ip_secondary = try(var.instances[name].interfaces[i].secondary_ips, null) != null ? var.instances[name].interfaces[i].secondary_ips : []
     }]
   } }
 }
