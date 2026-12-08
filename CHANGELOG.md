@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.0](https://github.com/f5devcentral/terraform-google-f5-bigip-ha/compare/v0.2.3...v0.3.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* Existing deployments using stateless module will need to be modified to use the scale-out module.
+
+### Features
+
+* Add flag to disable firewall rule creation ([c4a675d](https://github.com/f5devcentral/terraform-google-f5-bigip-ha/commit/c4a675dc607b46c55c9e1c33f73ca2c89ea28fec))
+* Prefer scale-out and active-standby naming ([0adfc19](https://github.com/f5devcentral/terraform-google-f5-bigip-ha/commit/0adfc1958a8d0a5e7de5fa3f92d2ae1a982d9884))
+
+
+### Bug Fixes
+
+* Fix alias IP bug with manual interfaces ([3effc7b](https://github.com/f5devcentral/terraform-google-f5-bigip-ha/commit/3effc7b854cbd56c314911cd294928e64edc33bb))
+* Update BIG-IP BYOL with NLB to v21.1.0 ([6c31542](https://github.com/f5devcentral/terraform-google-f5-bigip-ha/commit/6c31542fe6705f21ee42b30547b572c7ce8ad28a))
+* Update default BIG-IP version to latest v21.1 ([ca29127](https://github.com/f5devcentral/terraform-google-f5-bigip-ha/commit/ca291270ebb66521e4c6c036d038590d5d5e36b0))
+
 ## [0.2.3](https://github.com/f5devcentral/terraform-google-f5-bigip-ha/compare/v0.2.2...v0.2.3) (2026-05-01)
 
 
