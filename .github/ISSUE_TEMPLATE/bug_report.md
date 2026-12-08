@@ -16,9 +16,9 @@ provide as much detail as possible.
 
 ## Modules used
 
-* [x] Stateful HA module (default)
-* [ ] Template module - used with stateless module or stateful MIG example
-* [ ] Stateless HA module
+* [x] Active-Standby (or Active-Active) stateful HA module (default)
+* [ ] Template module - used with scale-out module
+* [ ] scale-out HA module
 
 ## GCP environment
 

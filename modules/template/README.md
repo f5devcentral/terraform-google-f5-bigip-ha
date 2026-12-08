@@ -1,10 +1,10 @@
 # BIG-IP Instance Template
 
-This sub-module creates a Google Compute instance template suitable for BIG-IP.
+This sub-module creates a Google Compute instance template suitable for BIG-IP scale-out deployments.
 
-> NOTE: This module is not intended to be used directly but as a common configuration element for a collection of
-> stateful instances as created by the root module, or as the template for a _managed group_ of stateless instances as
-> created by stateless module.
+> [!NOTE]
+> This module is not intended to be used directly but as a template for a _managed group_ of scale-out instances as
+> created by scale-out module.
 
 <!-- markdownlint-disable no-inline-html no-bare-urls table-column-style -->
 <!-- BEGIN_TF_DOCS -->
@@ -39,7 +39,7 @@ No modules.
 | <a name="input_description"></a> [description](#input\_description) | An optional description to add to the InstanceTemplate. If null/empty (default), a description will be generated. | `string` | `null` | no |
 | <a name="input_disk_size_gb"></a> [disk\_size\_gb](#input\_disk\_size\_gb) | Use this flag to set the boot volume size in GB. If left at the default value<br/>the boot disk will have the same size as the base image. | `number` | `null` | no |
 | <a name="input_disk_type"></a> [disk\_type](#input\_disk\_type) | The boot disk type to use with instances; can be 'pd-balanced', 'pd-ssd' (default),<br/>or 'pd-standard'. | `string` | `"pd-ssd"` | no |
-| <a name="input_image"></a> [image](#input\_image) | The self-link URI for a BIG-IP image to use as a base for the VM cluster. This<br/>can be an official F5 image from GCP Marketplace, or a customised image. The default value is the latest BIG-IP v21 PAYG<br/>Good 10gbps image as of module publishing. | `string` | `"projects/f5-7626-networks-public/global/images/f5-bigip-21-1-0-4-0-0-3-payg-good-10gbps-261023034344"` | no |
+| <a name="input_image"></a> [image](#input\_image) | The self-link URI for a BIG-IP image to use as a base for the VM cluster. This<br/>can be an official F5 image from GCP Marketplace, or a customised image. The default value is the latest BIG-IP v21 PAYG<br/>Good 10gbps image as of module publishing. | `string` | `"projects/f5-7626-networks-public/global/images/f5-bigip-21-1-0-4-0-19-3-payg-good-10gbps-261112172757"` | no |
 | <a name="input_instance_description"></a> [instance\_description](#input\_instance\_description) | An optional description to add to the BIG-IP Instances created from the template. If null/empty (default), a<br/>description will be generated. | `string` | `null` | no |
 | <a name="input_labels"></a> [labels](#input\_labels) | An optional map of string key:value pairs that will be applied to all resources<br/>created that accept labels. Default is an empty map. | `map(string)` | `{}` | no |
 | <a name="input_machine_type"></a> [machine\_type](#input\_machine\_type) | The machine type to use for BIG-IP VMs; this may be a standard GCE machine type,<br/>or a customised VM ('custom-VCPUS-MEM\_IN\_MB'). Default value is 'n1-standard-8'.<br/>\_NOTE:\_ machine\_type is highly-correlated with network bandwidth and performance;<br/>an N2 machine type will give better performance but has limited regional availability. | `string` | `"n1-standard-8"` | no |

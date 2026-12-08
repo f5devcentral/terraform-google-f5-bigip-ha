@@ -18,9 +18,9 @@ from tests.examples import DEFAULT_BACKEND_SERVICE_SELF_LINK_PATTERN, DEFAULT_TA
 
 
 @pytest.fixture(scope="session")
-def stateless_module_dir() -> pathlib.Path:
-    """Return the Path of the stateless module."""
-    module_dir = pathlib.Path(__file__).parent.parent.parent.joinpath("modules/stateless").resolve()
+def scale_out_module_dir() -> pathlib.Path:
+    """Return the Path of the scale-out module."""
+    module_dir = pathlib.Path(__file__).parent.parent.parent.joinpath("modules/scale-out").resolve()
     assert module_dir.exists()
     assert module_dir.is_dir()
     assert module_dir.joinpath("main.tf").exists()
@@ -45,7 +45,7 @@ def fixture_dir(  # noqa: PLR0917
     common_fixture_dir_ignores: Callable[[Any, list[str]], set[str]],
     root_module_dir: pathlib.Path,
     template_module_dir: pathlib.Path,
-    stateless_module_dir: pathlib.Path,
+    scale_out_module_dir: pathlib.Path,
     examples_dir: pathlib.Path,
 ) -> Callable[[str, str], pathlib.Path]:
     """Return a builder that makes a copy of the example with modified backend and module sources."""
@@ -57,8 +57,8 @@ def fixture_dir(  # noqa: PLR0917
         pattern=r'source\s*=\s*"(?:(?:registry.(?:opentofu|terraform).io/)?(memes|f5devcentral)/f5-bigip-ha/google//modules/template|(?:git::)?https://github\.com/(?:memes|f5devcentral)/terraform-google-f5-bigip-ha//modules/template/?(?:\?ref=.*)?)"\B(?:\s*version\s*=\s*".*"\B)?',
         flags=re.MULTILINE,
     )
-    stateless_module_pattern = re.compile(
-        pattern=r'source\s*=\s*"(?:(?:registry.(?:opentofu|terraform).io/)?(memes|f5devcentral)/f5-bigip-ha/google//modules/stateless|(?:git::)?https://github\.com/(?:memes|f5devcentral)/terraform-google-f5-bigip-ha//modules/stateless/?(?:\?ref=.*)?)"\B(?:\s*version\s*=\s*".*"\B)?',
+    scale_out_module_pattern = re.compile(
+        pattern=r'source\s*=\s*"(?:(?:registry.(?:opentofu|terraform).io/)?(memes|f5devcentral)/f5-bigip-ha/google//modules/scale-out|(?:git::)?https://github\.com/(?:memes|f5devcentral)/terraform-google-f5-bigip-ha//modules/scale-out/?(?:\?ref=.*)?)"\B(?:\s*version\s*=\s*".*"\B)?',
         flags=re.MULTILINE,
     )
 
@@ -89,8 +89,8 @@ def fixture_dir(  # noqa: PLR0917
                     pattern=template_module_pattern,
                     repl=f'source = "{template_module_dir!s}/"',
                     string=re.sub(
-                        pattern=stateless_module_pattern,
-                        repl=f'source = "{stateless_module_dir!s}/"',
+                        pattern=scale_out_module_pattern,
+                        repl=f'source = "{scale_out_module_dir!s}/"',
                         string=original,
                     ),
                 ),

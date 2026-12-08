@@ -4,60 +4,68 @@
 ![GitHub last commit](https://img.shields.io/github/last-commit/f5devcentral/terraform-google-f5-bigip-ha)
 [![Contributor Covenant](https://img.shields.io/badge/Code_of_conduct-Yes-4baaaa.svg)](code_of_conduct.md)
 
-> NOTE: This module is pre-release and functionality can change abruptly prior to v1.0 release. Be sure to pin to an
-> exact version to avoid unintentional breakage due to updates.
+> [!NOTE]
+> This module is pre-release and functionality can change abruptly prior to v1.0 release. Be sure to pin to an exact
+> version to avoid unintentional breakage due to updates.
 
 This Terraform module creates Google Cloud infrastructure for an *opinionated, stateful, regional or zonal cluster* of
 F5 BIG-IP VE instances, that are **ready to be joined as a sync group** - the actual joining of the instances
-as a group relies on manual post-deployment configuration OR the use of a full declarative onboarding payload appropriate
-to your scenario.
+as a group relies on manual post-deployment configuration OR the use of a full declarative onboarding payload
+appropriate to your scenario. See the [deployment examples](./examples/) for both scenarios.
 
 ![BIG-IP VE and supporting resources created by module](./deployment.png)
 *Figure 1: The Google Cloud resources created by the module.*
 
-> For the purpose of this module, *stateful* is taken to mean that each BIG-IP VE instance will have predetermined name,
-> IP addresses, and other fixed properties, so that each instance can be aware of the names and IP addresses of*other*
-> BIG-IP instances in the deployment. This simplifies the configuration that can be shared between the instances to
-> create an Active-Standby (one instance handles all traffic) or Active-Active (all instances could handle traffic) HA
-> deployment.
+> [!IMPORTANT]
 >
-> The [stateless](modules/stateless) sub-module can be used to create an Active-Active HA cluster of BIG-IP VE instances
-> that do not share configuration, where each instance is created and destroyed as part of a Google Cloud Managed
-> Instance Group. The [stateless](modules/stateless) module can be used for *manual-scaling* and *autoscaling*
-> scenarios.
+> * For the purpose of this module, *stateful* is taken to mean that each BIG-IP VE instance will have predetermined
+>   name, IP addresses, and other fixed properties, so that each instance can be aware of the names and IP addresses of
+>   *other* BIG-IP instances in the deployment. This simplifies the configuration that can be shared between the
+>   instances to create an Active-Standby (one instance handles all traffic) or Active-Active (all instances could
+>   handle traffic) HA deployment.
+>
+> * The [scale-out](modules/scale-out) sub-module can be used to create an Active-Active HA cluster of *standalone*
+>   BIG-IP VE instances that do not share configuration, where each instance is created and destroyed as part of a
+>   Google Cloud Managed Instance Group. The [scale-out](modules/scale-out) module can be used for *manual-scaling* and
+>   *autoscaling* scenarios.
 
 ## What makes the module opinionated, and why might it be wrong for me?
 
-You can roll your own HA deployment using F5's published [BIG-IP on Google Cloud Terraform module][upstream] module, by
+You can roll your own HA deployment using F5's published [BIG-IP on Google Cloud Terraform module][upstream] module and
 deploying a set of VE instances that can be joined into a device sync group, but it has defaults for consistency with
 other CSPs that can make it harder to create a group during instantiation. This module makes the following choices to
-ease creation and management of a stateful HA cluster.
+ease creation and management of an active-standby (or active-active) HA cluster with full ConfigSync support, but
+requires that module consumers provide a suitable *runtime-init* configuration
 
-1. Access control for data-plane traffic and control-plane
+1. Access control for data-plane and control-plane traffic
 
+   > [!IMPORTANT]
    > OPINION: Firewall rules for general data-plane and control-plane access is the responsibility of the module
    > consumer.
 
    There are too many permutations for simple and hierarchical firewall rules in GCP; some organizations may prefer to
    use Compute Engine tags, others will use source and target addresses, or service accounts. For this reason the
    module will not create Firewall rules for data-plane traffic or operator access to control-plane,
-   *other than the rules required for BIG-IP ConfigSync and Failover group operations.*
+   *other than the rules required for BIG-IP ConfigSync and Failover group operations*.
 
-   The [examples](./examples/) include example firewall rules for public VIP and operator access which can be used
-   as starting points.
+   The [examples](./examples/) provide sample deployments that include firewall rules for public VIP and operator
+   access which can be used as starting points for your own scenarios.
 
 1. Virtual machine naming
 
+   > [!IMPORTANT]
    > OPINION: VM names should be deterministic to ease onboarding of a DSC cluster through runtime-init.
 
    The module provides a `num_instances` input to create between 2 and 8 instances with consistent names of the form
    *PREFIX-bigip-N*, where *PREFIX* is the value of `prefix` input variable and *N* is the one-based index of the VM in
-   the cluster.
+   the cluster. By enforcing a naming convention the *runtime-init* configurations required to enable BIG-IP
+   **Device Trust** can be known by each VE instance even before it's partner is instantiated.
 
    The `instances` variable can be used to override this behavior and allow you to set the name of every instance explicitly.
 
 1. Subnetwork and IP addressing
 
+   > [!IMPORTANT]
    > OPINION: Subnetworks used and addressing flags should be consistent on all created instances, and the cluster should
    > be *regional* or *zonal*.
 
@@ -72,6 +80,7 @@ ease creation and management of a stateful HA cluster.
 
 1. Metadata - provide cluster onboarding information as instance metadata values
 
+   > [!IMPORTANT]
    > OPINION: Enable declarative onboarding for arbitrary clusters with sync group members without relying on prior
    > knowledge of primary IP addresses.
 
@@ -89,12 +98,13 @@ ease creation and management of a stateful HA cluster.
 
 1. Overriding per-instance defaults
 
+   > [!IMPORTANT]
    > OPINION: Consumers of the module should be able to customize VM names, assign primary and secondary IP addresses,
    > and metadata to named instances.
 
    The `instances` input allows module consumers to set specific names to use for VMs, assign primary and secondary IP
    addresses, and add metadata to BIG-IP VMs on a per-instance basis. The input is a Terraform map where each key will
-   be the name of an instance, and optional
+   be the name of an instance, and optional fields to override default values.
 
    > **NOTE:** The `instances` variable has precedence over `prefix` and `num_instances`; if `instances` is provided and
    > not null or empty, a VM will be created for each key in `instances`, ignoring the value of `prefix` and
@@ -102,6 +112,7 @@ ease creation and management of a stateful HA cluster.
 
 1. Module responsibility for onboarding stops at management interface configuration and launching of runtime-init
 
+   > [!WARNING]
    > OPINION: Consumers of the module must provide a runtime-init configuration to set passwords, enable data-plane, and
    > add applications, etc.
 
@@ -110,8 +121,8 @@ ease creation and management of a stateful HA cluster.
    the management interface (eth1, as determined by `management_interface_index` variable) of every instance from
    Compute Engine metadata, attempt to download and install runtime-init, then execute a provided configuration file.
 
-   If a runtime-init configuration file is not provided the instances will not be fully configured; the admin user
-   password will be unset, device sync will not be setup, etc.
+   ***If a runtime-init configuration file is not provided the instances will not be fully configured; the admin user
+   password will be unse, device trust and configsync will not be setup, etc.***
 
 <!-- markdownlint-disable no-inline-html no-bare-urls table-column-style -->
 <!-- BEGIN_TF_DOCS -->
@@ -157,7 +168,7 @@ No modules.
 | <a name="input_disk_size_gb"></a> [disk\_size\_gb](#input\_disk\_size\_gb) | Use this flag to set the boot volume size in GB. If left at the default value<br/>the boot disk will have the same size as the base image. | `number` | `null` | no |
 | <a name="input_disk_type"></a> [disk\_type](#input\_disk\_type) | The boot disk type to use with instances; can be 'pd-balanced', 'pd-ssd' (default),<br/>or 'pd-standard'. | `string` | `"pd-ssd"` | no |
 | <a name="input_host_domain"></a> [host\_domain](#input\_host\_domain) | Defines the common DNS domain name to append to each BIG-IP instance's name to set the Compute Engine hostname value.<br/>If null or empty (default), the Compute Engine hostname will not be specified and default Compute Engine hostname<br/>assignment will occur.<br/>NOTE: This can also be set or overridden on a per-instance basis using the `instances` variable. | `string` | `null` | no |
-| <a name="input_image"></a> [image](#input\_image) | The self-link URI for a BIG-IP image to use as a base for the VM cluster. This<br/>can be an official F5 image from GCP Marketplace, or a customised image. The default value is the latest BIG-IP v21 PAYG<br/>Good 10gbps image as of module publishing. | `string` | `"projects/f5-7626-networks-public/global/images/f5-bigip-21-1-0-4-0-0-3-payg-good-10gbps-261023034344"` | no |
+| <a name="input_image"></a> [image](#input\_image) | The self-link URI for a BIG-IP image to use as a base for the VM cluster. This<br/>can be an official F5 image from GCP Marketplace, or a customised image. The default value is the latest BIG-IP v21 PAYG<br/>Good 10gbps image as of module publishing. | `string` | `"projects/f5-7626-networks-public/global/images/f5-bigip-21-1-0-4-0-19-3-payg-good-10gbps-261112172757"` | no |
 | <a name="input_instances"></a> [instances](#input\_instances) | An optional map of instances names that will be used to override num\_instances and common parameters. When creating BIG-IP<br/>instances the names will correspond to the keys in `instances` variable, and each instance named will receive the<br/>hostname, primary and/or Alias IPs associated with the instance. | <pre>map(object({<br/>    hostname = optional(string)<br/>    metadata = optional(map(string))<br/>    interfaces = optional(list(object({<br/>      primary_ip = optional(string)<br/>      secondary_ips = optional(list(object({<br/>        cidr       = string<br/>        range_name = optional(string)<br/>      })))<br/>    })))<br/>  }))</pre> | `null` | no |
 | <a name="input_labels"></a> [labels](#input\_labels) | An optional map of string key:value pairs that will be applied to all resources created that accept labels, overriding<br/>the value present in the Instance Template. Default is null. | `map(string)` | `null` | no |
 | <a name="input_machine_type"></a> [machine\_type](#input\_machine\_type) | The machine type to use for BIG-IP VMs; this may be a standard GCE machine type,<br/>or a customised VM ('custom-VCPUS-MEM\_IN\_MB'). Default value is 'n1-standard-8'.<br/>\_NOTE:\_ machine\_type is highly-correlated with network bandwidth and performance;<br/>an N2 machine type will give better performance but has limited regional availability. | `string` | `"n1-standard-8"` | no |

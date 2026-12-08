@@ -32,9 +32,9 @@ ADMIN_USER_PASSWORD = "3408ytqe^f23"  # spell-checker: disable-line
 # "Major Release, Minor Release, and Long-Term Stability Release versions supported with active software development" as
 # found at https://my.f5.com/manage/s/article/K5903 at time of commit.
 BIG_IP_IMAGES = {
-    "21.1.0": "projects/f5-7626-networks-public/global/images/f5-bigip-21-1-0-4-0-0-3-payg-good-1gbps-261023033836",
-    "17.5.1": "projects/f5-7626-networks-public/global/images/f5-bigip-17-5-1-9-0-174-12-payg-good-1gbps-260922153225",
-    "17.1.3": "projects/f5-7626-networks-public/global/images/f5-bigip-17-1-3-7-0-0-4-payg-good-1gbps-261023030117",
+    "21.1.0": "projects/f5-7626-networks-public/global/images/f5-bigip-21-1-0-4-0-19-3-payg-good-1gbps-261112172048",
+    "17.5.1": "projects/f5-7626-networks-public/global/images/f5-bigip-17-5-1-10-0-80-35-payg-good-1gbps-261112181107",
+    "17.1.3": "projects/f5-7626-networks-public/global/images/f5-bigip-17-1-3-6-0-14-20-payg-good-1gbps-261112190112",
 }
 
 # Test scenarios will be built that are the product of BIG-IP versions and various NIC assignments; since these tests

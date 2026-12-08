@@ -13,13 +13,13 @@ from tests import cloud_config_asserter
 
 @pytest.fixture(scope="session")
 def templates_dir() -> pathlib.Path:
-    """Return a Path to the directory containing Jinja2 templates for stateless test cases."""
+    """Return a Path to the directory containing Jinja2 templates for template test cases."""
     return pathlib.Path(__file__).parent.joinpath("templates").resolve()
 
 
 @pytest.fixture(scope="session")
 def files_dir() -> pathlib.Path:
-    """Return a Path to the directory containing static files in stateless module."""
+    """Return a Path to the directory containing static files in template module."""
     files_dir = pathlib.Path(__file__).parent.parent.parent.joinpath("modules/template/files").resolve()
     assert files_dir.exists()
     assert files_dir.is_dir()

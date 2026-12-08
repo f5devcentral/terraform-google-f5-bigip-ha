@@ -13,7 +13,7 @@ updates:
     directories:
       - /
       - /examples/**
-      - /modules/stateless
+      - /modules/scale-out
       - /modules/template
     schedule:
       interval: weekly
