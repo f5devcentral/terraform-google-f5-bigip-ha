@@ -101,7 +101,7 @@ resource "google_secret_manager_secret_version" "admin_password" {
 
 # This will create a BIG-IP HA pair with required firewall rules for DSC.
 module "bigip_ha" {
-  source     = "git::https://github.com/f5devcentral/terraform-google-f5-bigip-ha?ref=v0.2.3" # x-release-please-version
+  source     = "git::https://github.com/f5devcentral/terraform-google-f5-bigip-ha?ref=v0.3.0" # x-release-please-version
   project_id = var.project_id
   prefix     = var.name
   # For consistent and predictable naming, it is important to set the common DNS domain name to use with instances; for
