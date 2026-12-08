@@ -9,15 +9,15 @@
       "extra-files": [
         {
           "type": "generic",
-          "path": "examples/stateful-nlb/main.tf"
+          "path": "examples/active-standby-nlb/main.tf"
         },
         {
           "type": "generic",
-          "path": "examples/stateful-nlb-byol/main.tf"
+          "path": "examples/active-standby-nlb-byol/main.tf"
         },
         {
           "type": "generic",
-          "path": "examples/stateless-nlb/main.tf"
+          "path": "examples/scale-out-nlb/main.tf"
         }
       ]
     }

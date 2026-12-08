@@ -40,7 +40,7 @@ from tests import (
     handle_extended_operation,
     skip_destroy_phase,
 )
-from tests.stateless import DEFAULT_INSTANCE_GROUP_MANAGER_SELF_LINK_PATTERN
+from tests.scale_out import DEFAULT_INSTANCE_GROUP_MANAGER_SELF_LINK_PATTERN
 
 DEFAULT_PREFIX = "bigip-ha"
 DEFAULT_LABELS = {

@@ -62,7 +62,6 @@
         "secretmanager",
         "setdb",
         "shellcheck",
-        "sles",
         "snat",
         "sysdb",
         "templatefile",
